@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <title>浮空刃城：机械龙战</title>
+    <link rel="stylesheet" href="./game.css">
+    <script src="./gamewars-sdk.js"></script>
+    <script src="./game.js" defer></script>
+  </head>
+  <body>
+    <canvas id="stage" width="1280" height="720"></canvas>
+    <div class="hud-top">
+      <div class="hud-badge">
+        <span id="hud-mode" class="pill">爽点直达</span>
+        <strong id="hud-scene">载入战场…</strong>
+      </div>
+      <div id="hud-loadout" class="hud-tags"></div>
+      <div class="hud-save-bar">
+        <span id="hud-score">战绩 0</span>
+        <button id="btn-save" type="button">云存战绩</button>
+        <button id="btn-load" type="button">读档</button>
+      </div>
+    </div>
+    <div class="touch-pad">
+      <div class="pad-left">
+        <button id="btn-left" type="button" aria-label="向左">◀</button>
+        <button id="btn-jump" type="button" aria-label="腾空">▲</button>
+        <button id="btn-right" type="button" aria-label="向右">▶</button>
+      </div>
+      <div class="pad-right">
+        <button id="btn-dash" class="accent" type="button">瞬步 / 力场</button>
+        <button id="btn-slash" class="primary" type="button">主武器爆发</button>
+      </div>
+    </div>
+    <p id="hud-toast" class="hud-toast" role="status"></p>
+  </body>
+</html>

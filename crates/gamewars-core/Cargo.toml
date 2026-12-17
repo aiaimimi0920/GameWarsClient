@@ -1,0 +1,26 @@
+[package]
+name = "gamewars-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GameWars 五端共享分片游戏流引擎：清单与 MP4 校验、磁盘内容寻址 LRU 与永久存档仓、流式 VFS、三级熔断调度与 NAccount 云同步"
+
+[lib]
+name = "gamewars_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+ureq.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

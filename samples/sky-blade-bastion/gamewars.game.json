@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "slug": "sky-blade-bastion",
+  "title": "浮空刃城：机械龙战",
+  "summary": "高空浮岛高速雷鸣斩击与浮游炮激光防空战，支持双爽点满配直达与云存档战绩同步。",
+  "orientation": "landscape",
+  "controls": ["touch", "keyboard", "mouse"],
+  "entry": "index.html",
+  "bootFiles": ["index.html", "game.css", "gamewars-sdk.js", "game.js"],
+  "overviewClip": {
+    "title": "浮空刃城全景与双章节概览",
+    "clipPath": "clips/overview.mp4",
+    "durationMs": 12000
+  },
+  "climaxSlices": [
+    {
+      "id": "boss-dual-thunder",
+      "title": "二阶段狂暴机械龙 · 雷鸣双刀斩",
+      "loadoutTags": ["传说雷鸣双刀", "无限瞬步芯片", "二阶段狂暴机械龙"],
+      "clipPath": "clips/boss-dual-thunder.mp4",
+      "durationMs": 12000,
+      "preloadFiles": [
+        "slices/boss-dual-thunder.preset.json",
+        "chunks/arena_dragon.json"
+      ],
+      "presetPath": "slices/boss-dual-thunder.preset.json"
+    },
+    {
+      "id": "siege-overdrive",
+      "title": "百机防空甲板 · 四联浮游炮超载",
+      "loadoutTags": ["四联激光浮游炮", "时间缓速力场", "百机防空波次"],
+      "clipPath": "clips/siege-overdrive.mp4",
+      "durationMs": 11500,
+      "preloadFiles": [
+        "slices/siege-overdrive.preset.json",
+        "chunks/siege_deck.json"
+      ],
+      "presetPath": "slices/siege-overdrive.preset.json"
+    }
+  ]
+}

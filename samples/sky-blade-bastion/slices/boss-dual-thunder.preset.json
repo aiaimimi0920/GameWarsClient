@@ -1,0 +1,13 @@
+{
+  "sliceId": "boss-dual-thunder",
+  "chunkPath": "chunks/arena_dragon.json",
+  "weapon": "dual-thunder",
+  "weaponLabel": "传说雷鸣双刀",
+  "dashCooldownMs": 160,
+  "attackDamage": 42,
+  "droneCount": 0,
+  "timeSlowFactor": 1,
+  "bossHp": 1800,
+  "bossPhase": 2,
+  "loadoutTags": ["传说雷鸣双刀", "无限瞬步芯片", "二阶段狂暴机械龙"]
+}

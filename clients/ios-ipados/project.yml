@@ -1,0 +1,56 @@
+name: GameWars
+options:
+  bundleIdPrefix: com.aiaimimi
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  GameWarsKit:
+    type: framework
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/GameWarsKit
+    dependencies:
+      - framework: Frameworks/GameWarsCore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yamiyu.gamewars.kit
+        DEFINES_MODULE: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lresolv"
+  GameWars:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/GameWarsApp
+      - path: PrivacyInfo.xcprivacy
+    dependencies:
+      - target: GameWarsKit
+      - framework: Frameworks/GameWarsCore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yamiyu.gamewars.ios
+        TARGETED_DEVICE_FAMILY: "1,2" # 1 = iPhone, 2 = iPadOS
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: GameWars
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleURLTypes:
+          - CFBundleURLName: com.yamiyu.gamewars.oauth
+            CFBundleURLSchemes:
+              - gamewars

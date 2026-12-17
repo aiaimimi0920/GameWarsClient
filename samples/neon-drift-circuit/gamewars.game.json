@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "slug": "neon-drift-circuit",
+  "title": "夜港疾风：极限追击",
+  "summary": "竖屏单手可玩的霓虹海港漂移竞速，直达决胜五连发卡弯，满格三管紫焰氮气开局超车。",
+  "orientation": "portrait",
+  "controls": ["touch", "keyboard"],
+  "entry": "index.html",
+  "bootFiles": ["index.html", "game.css", "gamewars-sdk.js", "game.js"],
+  "climaxSlices": [
+    {
+      "id": "final-hairpin-nitro",
+      "title": "决胜五连发卡弯 · 三管紫焰氮气全开",
+      "loadoutTags": ["S级双涡轮超跑", "三管满格紫焰氮气", "决胜五连发卡弯"],
+      "clipPath": "clips/final-hairpin-nitro.mp4",
+      "durationMs": 11500,
+      "preloadFiles": [
+        "slices/final-hairpin-nitro.preset.json",
+        "chunks/track_hairpin.json"
+      ],
+      "presetPath": "slices/final-hairpin-nitro.preset.json"
+    }
+  ]
+}

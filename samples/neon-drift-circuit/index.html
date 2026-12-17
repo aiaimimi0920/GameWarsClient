@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <title>夜港疾风：极限追击</title>
+    <link rel="stylesheet" href="./game.css">
+    <script src="./gamewars-sdk.js"></script>
+    <script src="./game.js" defer></script>
+  </head>
+  <body>
+    <canvas id="road" width="720" height="1280"></canvas>
+    <div class="hud">
+      <div class="hud-row">
+        <span id="race-mode" class="pill">爽点直达</span>
+        <strong id="race-title">决胜五连发卡弯</strong>
+      </div>
+      <div id="race-tags" class="tags"></div>
+      <div class="hud-row stats">
+        <span id="race-speed">240 km/h</span>
+        <span id="race-nitro">氮气 ●●●</span>
+        <span id="race-score">漂移分 0</span>
+        <button id="race-save" type="button">云存纪录</button>
+        <button id="race-load" type="button">读档</button>
+      </div>
+      <div class="hud-row">
+        <span id="race-progress"></span>
+        <span id="race-condition"></span>
+        <span id="race-best"></span>
+      </div>
+      <div class="hud-row">30 秒内冲线；左右漂移集气，撞车或护栏会损伤、减速并扣分。</div>
+    </div>
+    <section id="race-result" class="result" role="status" hidden>
+      <h2 id="race-result-title"></h2>
+      <p id="race-result-summary"></p>
+      <button id="race-retry" type="button">再来一局</button>
+    </section>
+    <div class="controls">
+      <button id="steer-left" type="button">◀ 左漂移</button>
+      <button id="boost-nitro" class="nitro" type="button">紫焰氮气爆发</button>
+      <button id="steer-right" type="button">右漂移 ▶</button>
+    </div>
+    <p id="race-toast" class="toast" role="status"></p>
+  </body>
+</html>

@@ -1,0 +1,177 @@
+//! 开玩期零抢占三级 I/O 调度器（支持队列去重、切卡代际取消与 RAII 并发名额自动回收）：
+//! - `P0ActiveGameVfs`：当前开玩游戏的实时按需分块读取（始终放行）；
+//! - `P1CurrentCardPrewarm`：信息流当前停留卡片的爽点首跳文件预热（进入开玩态后暂停）；
+//! - `P2NextCardClipPrefetch`：下一款游戏的短片预取（进入开玩态后立即冻结）。
+
+use parking_lot::Mutex;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IoPriority {
+    P0ActiveGameVfs = 0,
+    P1CurrentCardPrewarm = 1,
+    P2NextCardClipPrefetch = 2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IoJob {
+    pub id: u64,
+    pub generation: u64,
+    pub priority: IoPriority,
+    pub key: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug)]
+pub struct ZeroStutterScheduler {
+    play_mode_locked: bool,
+    background_generation: u64,
+    max_inflight: usize,
+    inflight_p0: usize,
+    inflight_background: usize,
+    queued_keys: BTreeSet<String>,
+    p0_queue: VecDeque<IoJob>,
+    p1_queue: VecDeque<IoJob>,
+    p2_queue: VecDeque<IoJob>,
+}
+
+impl ZeroStutterScheduler {
+    pub fn new(max_inflight: usize) -> Self {
+        Self {
+            play_mode_locked: false,
+            background_generation: 1,
+            max_inflight: max_inflight.max(1),
+            inflight_p0: 0,
+            inflight_background: 0,
+            queued_keys: BTreeSet::new(),
+            p0_queue: VecDeque::new(),
+            p1_queue: VecDeque::new(),
+            p2_queue: VecDeque::new(),
+        }
+    }
+
+    pub fn is_play_mode_locked(&self) -> bool {
+        self.play_mode_locked
+    }
+
+    pub fn background_generation(&self) -> u64 {
+        self.background_generation
+    }
+
+    /// 切换卡片或游戏时递增后台代际并清空过期预热队列，防止快速连刷堆积无效预热任务。
+    pub fn bump_background_generation(&mut self) -> u64 {
+        self.background_generation += 1;
+        for j in self.p1_queue.drain(..) {
+            self.queued_keys.remove(&j.key);
+        }
+        for j in self.p2_queue.drain(..) {
+            self.queued_keys.remove(&j.key);
+        }
+        self.background_generation
+    }
+
+    pub fn enqueue(&mut self, mut job: IoJob) -> bool {
+        if job.priority != IoPriority::P0ActiveGameVfs && self.play_mode_locked {
+            return false;
+        }
+        if !self.queued_keys.insert(job.key.clone()) {
+            return false;
+        }
+        if job.generation == 0 {
+            job.generation = self.background_generation;
+        }
+        match job.priority {
+            IoPriority::P0ActiveGameVfs => self.p0_queue.push_back(job),
+            IoPriority::P1CurrentCardPrewarm => self.p1_queue.push_back(job),
+            IoPriority::P2NextCardClipPrefetch => self.p2_queue.push_back(job),
+        }
+        true
+    }
+
+    /// 进入开玩态：立即冻结所有后台预热与下一张卡片预取，仅调度 P0 游戏运行时按需分块。
+    pub fn enter_play_mode(&mut self) {
+        self.play_mode_locked = true;
+        self.bump_background_generation();
+    }
+
+    /// 退回信息流态：恢复当前卡片预热与下一张短片预取。
+    pub fn return_to_feed_mode(&mut self) {
+        self.play_mode_locked = false;
+        self.bump_background_generation();
+    }
+
+    pub fn try_acquire_p0(&mut self) -> bool {
+        // 前台 P0 享有独立保底并发额度，不与后台预热混抢阻塞
+        if self.inflight_p0 >= self.max_inflight.saturating_add(4) {
+            return false;
+        }
+        self.inflight_p0 += 1;
+        true
+    }
+
+    pub fn poll_next(&mut self) -> Option<IoJob> {
+        if self.inflight_p0 + self.inflight_background >= self.max_inflight {
+            return None;
+        }
+        if let Some(job) = self.p0_queue.pop_front() {
+            self.queued_keys.remove(&job.key);
+            self.inflight_p0 += 1;
+            return Some(job);
+        }
+        if self.play_mode_locked {
+            return None;
+        }
+        while let Some(job) = self.p1_queue.pop_front() {
+            self.queued_keys.remove(&job.key);
+            if job.generation == self.background_generation {
+                self.inflight_background += 1;
+                return Some(job);
+            }
+        }
+        while let Some(job) = self.p2_queue.pop_front() {
+            self.queued_keys.remove(&job.key);
+            if job.generation == self.background_generation {
+                self.inflight_background += 1;
+                return Some(job);
+            }
+        }
+        None
+    }
+
+    pub fn complete(&mut self, priority: IoPriority) {
+        match priority {
+            IoPriority::P0ActiveGameVfs => {
+                self.inflight_p0 = self.inflight_p0.saturating_sub(1);
+            }
+            IoPriority::P1CurrentCardPrewarm | IoPriority::P2NextCardClipPrefetch => {
+                self.inflight_background = self.inflight_background.saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn inflight_counts(&self) -> (usize, usize) {
+        (self.inflight_p0, self.inflight_background)
+    }
+}
+
+/// RAII 调度名额守卫：即使循环中途 `break`、提前返回或错误退出，也会 100% 归还 inflight 名额。
+pub struct SchedulerPermit {
+    scheduler: Arc<Mutex<ZeroStutterScheduler>>,
+    priority: IoPriority,
+}
+
+impl SchedulerPermit {
+    pub fn wrap(scheduler: Arc<Mutex<ZeroStutterScheduler>>, priority: IoPriority) -> Self {
+        Self {
+            scheduler,
+            priority,
+        }
+    }
+}
+
+impl Drop for SchedulerPermit {
+    fn drop(&mut self) {
+        self.scheduler.lock().complete(self.priority);
+    }
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "GameWars",
+  "version": "0.1.0",
+  "identifier": "com.yamiyu.gamewars.desktop",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "GameWars · 好玩的，好用的，都在这！（PC 旗舰端）",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://gamewars.yamiyu.com; media-src 'self' blob: gamewars-game: http://gamewars-game.localhost http://127.0.0.1:* https://gamewars.yamiyu.com; frame-src gamewars-game: http://gamewars-game.localhost; connect-src 'self' ipc: http://ipc.localhost gamewars-game: http://gamewars-game.localhost http://127.0.0.1:* https://gamewars.yamiyu.com https://auth.aiaimimi.com; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "resources": {
+      "../../../samples/sky-blade-bastion/**/*": "samples/sky-blade-bastion/",
+      "../../../samples/neon-drift-circuit/**/*": "samples/neon-drift-circuit/"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
+  }
+}

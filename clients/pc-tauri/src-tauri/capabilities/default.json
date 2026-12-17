@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "GameWars PC 桌面旗舰端主窗口最小能力声明（游戏子帧运行于无 allow-same-origin 的不透明 null-origin sandbox iframe，且自定义命令额外执行主壳 WebView 校验）",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen"
+  ]
+}

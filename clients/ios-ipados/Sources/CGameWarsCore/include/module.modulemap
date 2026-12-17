@@ -1,0 +1,4 @@
+module CGameWarsCore [system] {
+    header "gamewars_core.h"
+    export *
+}

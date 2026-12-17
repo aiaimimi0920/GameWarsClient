@@ -1,0 +1,233 @@
+* {
+  box-sizing: border-box;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 48%, #162238 0%, #090d16 78%);
+  color: #f4f7fb;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+#stage {
+  position: fixed;
+  top: 0;
+  left: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.hud-top {
+  position: fixed;
+  top: 10px;
+  left: 146px;
+  right: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.hud-badge,
+.hud-save-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(13, 19, 32, 0.82);
+  border: 1px solid rgba(125, 211, 252, 0.34);
+  border-radius: 8px;
+  pointer-events: auto;
+  font-size: 13px;
+}
+
+.pill {
+  padding: 2px 7px;
+  background: #f59e0b;
+  color: #111827;
+  border-radius: 4px;
+  font-weight: 700;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.hud-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hud-tags span {
+  padding: 4px 8px;
+  background: rgba(14, 116, 144, 0.8);
+  border: 1px solid rgba(103, 232, 249, 0.5);
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+button {
+  cursor: pointer;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  background: rgba(30, 41, 59, 0.9);
+  color: #f8fafc;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+button:active {
+  transform: scale(0.96);
+}
+
+.touch-pad {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  bottom: 14px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  pointer-events: none;
+}
+
+.pad-left,
+.pad-right {
+  display: flex;
+  gap: 8px;
+  pointer-events: auto;
+}
+
+.touch-pad button {
+  min-width: 54px;
+  min-height: 46px;
+  font-size: 14px;
+  border-radius: 10px;
+}
+
+.touch-pad button.primary {
+  background: rgba(234, 88, 12, 0.92);
+  border-color: #fdba74;
+  padding: 0 16px;
+}
+
+.touch-pad button.accent {
+  background: rgba(2, 132, 199, 0.9);
+  border-color: #7dd3fc;
+  padding: 0 14px;
+}
+
+.hud-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 74px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  margin: 0;
+  padding: 6px 14px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  font-size: 12px;
+  text-align: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.hud-toast.visible {
+  opacity: 1;
+}
+
+/* 纵向手机视口自适应：16:9 战场保持原始宽高比居中，顶部战术面板避让返回胶囊，底部双手柄盘适配 360dp 屏宽 */
+@media (max-aspect-ratio: 1/1) {
+  #stage {
+    top: 53%;
+    left: 0;
+    width: 100%;
+    height: 56.25vw;
+    max-height: calc(100% - 228px);
+    transform: translateY(-50%);
+    border-top: 1px solid rgba(56, 189, 248, 0.35);
+    border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
+  }
+
+  .hud-top {
+    top: 50px;
+    left: 10px;
+    right: 10px;
+    gap: 6px;
+  }
+
+  .hud-badge,
+  .hud-save-bar {
+    width: 100%;
+    justify-content: space-between;
+    padding: 5px 8px;
+    font-size: 12px;
+    gap: 6px;
+  }
+
+  .hud-save-bar #hud-score {
+    margin-right: auto;
+  }
+
+  .hud-tags {
+    width: 100%;
+    gap: 5px;
+  }
+
+  .hud-tags span {
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+
+  .hud-save-bar button {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  .touch-pad {
+    left: 10px;
+    right: 10px;
+    bottom: 16px;
+  }
+
+  .pad-left,
+  .pad-right {
+    gap: 6px;
+  }
+
+  .pad-left button {
+    min-width: 44px;
+    min-height: 46px;
+    padding: 0;
+    font-size: 14px;
+  }
+
+  .pad-right button.accent,
+  .pad-right button.primary {
+    min-width: 0;
+    min-height: 46px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .hud-toast {
+    bottom: 76px;
+  }
+}

@@ -1,0 +1,219 @@
+* {
+  box-sizing: border-box;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #0b0d19;
+  color: #f8fafc;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+#road {
+  position: fixed;
+  top: 0;
+  left: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.hud {
+  position: fixed;
+  top: 10px;
+  left: 146px;
+  right: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.hud-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(15, 18, 34, 0.84);
+  border: 1px solid rgba(192, 132, 252, 0.42);
+  border-radius: 8px;
+  font-size: 13px;
+  pointer-events: auto;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.pill {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #c084fc;
+  color: #1e1b4b;
+  font-weight: 700;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tags span {
+  padding: 3px 8px;
+  background: rgba(88, 28, 135, 0.8);
+  border: 1px solid rgba(216, 180, 254, 0.45);
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+button {
+  cursor: pointer;
+  border: 1px solid rgba(167, 139, 250, 0.45);
+  background: rgba(30, 27, 75, 0.92);
+  color: #f8fafc;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+button:active {
+  transform: scale(0.96);
+}
+
+.controls {
+  position: fixed;
+  left: 14px;
+  right: 14px;
+  bottom: 16px;
+  display: grid;
+  grid-template-columns: 1fr 1.25fr 1fr;
+  gap: 10px;
+}
+
+.controls button {
+  min-height: 48px;
+  font-size: 14px;
+}
+
+.controls button.nitro {
+  background: linear-gradient(135deg, #9333ea, #db2777);
+  border-color: #f5d0fe;
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 78px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  margin: 0;
+  padding: 6px 14px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(216, 180, 254, 0.45);
+  font-size: 12px;
+  text-align: center;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  pointer-events: none;
+}
+
+.toast.visible {
+  opacity: 1;
+}
+
+.result {
+  position: fixed;
+  z-index: 2;
+  top: 52%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(360px, calc(100% - 32px));
+  padding: 20px;
+  border: 1px solid #c084fc;
+  border-radius: 12px;
+  background: rgba(15, 18, 34, 0.97);
+  text-align: center;
+}
+
+.result[hidden] {
+  display: none;
+}
+
+.result h2 {
+  margin: 0 0 12px;
+}
+
+.result p {
+  line-height: 1.6;
+}
+
+.result button {
+  min-height: 44px;
+  background: #7e22ce;
+}
+
+.controls button:disabled {
+  opacity: 0.45;
+}
+
+/* 纵向手机视口自适应：HUD 置于左上返回胶囊下方，底部三键单行不折行适配 360dp 屏宽 */
+@media (max-aspect-ratio: 1/1) {
+  .hud {
+    top: 50px;
+    left: 10px;
+    right: 10px;
+    gap: 5px;
+  }
+
+  .hud-row {
+    width: 100%;
+    padding: 5px 8px;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .hud-row.stats {
+    justify-content: space-between;
+  }
+
+  .hud-row button {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  .tags {
+    gap: 5px;
+  }
+
+  .tags span {
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+
+  .controls {
+    left: 10px;
+    right: 10px;
+    bottom: 14px;
+    gap: 8px;
+  }
+
+  .controls button {
+    min-height: 46px;
+    padding: 0 6px;
+    font-size: 13px;
+  }
+}

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application
+        android:label="GameWars 目录验收"
+        android:networkSecurityConfig="@xml/catalog_fixture_network"
+        tools:replace="android:label" />
+</manifest>

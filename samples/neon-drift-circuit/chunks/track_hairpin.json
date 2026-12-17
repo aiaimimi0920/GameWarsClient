@@ -1,0 +1,7 @@
+{
+  "trackId": "track_hairpin",
+  "name": "新海港高架 · 决胜五连发卡弯",
+  "roadColor": "#161b2e",
+  "kerbColor": "#e879f9",
+  "curves": [0.9, -1.1, 1.25, -1.2, 0.85]
+}

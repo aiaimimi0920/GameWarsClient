@@ -1,0 +1,89 @@
+name: GameWarsClient CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gamewars-client-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.23.1
+      - name: Run SDK, sample game, and desktop UI tests
+        run: node --test sdk/tests/*.test.mjs clients/pc-tauri/tests/*.test.mjs
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+      - name: Install Rust stable toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+      - name: Test Rust workspace and verify bundled games
+        run: |
+          cargo test --workspace
+          cargo run -p gamewars-cli -- verify --source ./samples/sky-blade-bastion
+          cargo run -p gamewars-cli -- verify --source ./samples/neon-drift-circuit
+
+  secret_scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.23.1
+      - name: Install checksum-verified Gitleaks
+        run: |
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          curl --fail --silent --show-error --location --retry 2 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            --output "$RUNNER_TEMP/gitleaks.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --status
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks" gitleaks
+      - name: Scan current tracked active tree
+        run: |
+          mkdir -p "$RUNNER_TEMP/active-source"
+          git ls-files -z -- . |
+            tar --null -T - -cf - | tar -xf - -C "$RUNNER_TEMP/active-source"
+          "$RUNNER_TEMP/gitleaks/gitleaks" dir --redact=100 --no-banner \
+            --report-format=json --report-path="$RUNNER_TEMP/gitleaks-active.json" \
+            "$RUNNER_TEMP/active-source"
+      - name: Scan introduced commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          RANGE="$(node scripts/ci-secret-range.mjs)"
+          "$RUNNER_TEMP/gitleaks/gitleaks" git --redact=100 --no-banner \
+            --log-opts="$RANGE" --report-format=json \
+            --report-path="$RUNNER_TEMP/gitleaks-commits.json" .

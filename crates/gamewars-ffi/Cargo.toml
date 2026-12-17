@@ -1,0 +1,20 @@
+[package]
+name = "gamewars-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GameWars C-ABI (.xcframework / Swift) 与 Android JNI (.so / Kotlin) 代际安全跨语言桥接层"
+
+[lib]
+name = "gamewars_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+gamewars-core = { path = "../gamewars-core" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jni = "0.21"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,10 @@
+{
+  "sliceId": "final-hairpin-nitro",
+  "chunkPath": "chunks/track_hairpin.json",
+  "carModel": "S级双涡轮超跑 · 夜枭 GT-R",
+  "baseSpeedKmh": 258,
+  "boostSpeedKmh": 348,
+  "nitroCharges": 3,
+  "carColor": "#c084fc",
+  "loadoutTags": ["S级双涡轮超跑", "三管满格紫焰氮气", "决胜五连发卡弯"]
+}

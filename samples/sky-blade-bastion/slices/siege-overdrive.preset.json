@@ -1,0 +1,13 @@
+{
+  "sliceId": "siege-overdrive",
+  "chunkPath": "chunks/siege_deck.json",
+  "weapon": "quad-drones",
+  "weaponLabel": "四联激光浮游炮",
+  "dashCooldownMs": 420,
+  "attackDamage": 28,
+  "droneCount": 4,
+  "timeSlowFactor": 0.48,
+  "bossHp": 2200,
+  "bossPhase": 1,
+  "loadoutTags": ["四联激光浮游炮", "时间缓速力场", "百机防空波次"]
+}

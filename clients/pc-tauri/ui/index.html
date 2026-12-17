@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>GameWars · PC 桌面旗舰端</title>
+    <link rel="stylesheet" href="./styles.css">
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <div class="desktop-shell">
+      <aside class="nav-rail" aria-label="桌面主导航">
+        <div class="brand-box">
+          <span class="brand-mark">T</span>
+          <div>
+            <strong>GameWars</strong>
+            <small>PC 旗舰端 · v0.1.0</small>
+          </div>
+        </div>
+        <nav class="rail-tabs">
+          <button id="tab-feed" class="rail-btn" type="button" aria-pressed="true">▶ 即刷即玩流</button>
+          <button id="tab-arcade" class="rail-btn" type="button" aria-pressed="false">◫ 游廊与 20GB 仓</button>
+          <button id="tab-creator" class="rail-btn" type="button" aria-pressed="false">✦ 创作者 1GB 打包台</button>
+          <button id="tab-cloud" class="rail-btn" type="button" aria-pressed="false">⇄ 云同步与 NAccount</button>
+        </nav>
+        <div class="rail-footer">
+          <p id="gamepad-pill" class="chip">手柄：未连接（支持键鼠）</p>
+          <p id="io-breaker-pill" class="chip">I/O 调度：信息流预热态</p>
+          <p id="auth-pill" class="chip">身份：本地离线存档模式</p>
+        </div>
+      </aside>
+
+      <main class="main-canvas">
+        <header class="topbar">
+          <div>
+            <span id="view-kicker" class="kicker">原生 Rust VFS · 零 GC 流式直通</span>
+            <h1 id="view-heading">刷一下，换个游戏</h1>
+          </div>
+          <div class="topbar-actions">
+            <span id="status-banner" class="status-text" role="status">正在连接 gamewars-core 本地引擎…</span>
+            <button id="btn-sync-cloud" type="button">同步云端游戏流</button>
+            <button id="btn-fullscreen" type="button">独占全屏 (F11)</button>
+          </div>
+        </header>
+
+        <section id="panel-feed" class="view-panel">
+          <div class="feed-layout">
+            <div id="stage-viewport" class="stage-viewport" data-orientation="landscape">
+              <video id="stage-video" class="stage-video" muted loop playsinline autoplay></video>
+              <div id="stage-overlay" class="stage-overlay">
+                <div class="overlay-top">
+                  <div id="clip-pills" class="pill-row"></div>
+                  <span id="feed-counter" class="mono-badge">0 / 0</span>
+                </div>
+                <div class="overlay-bottom">
+                  <div id="loadout-row" class="pill-row"></div>
+                  <div class="cta-bar">
+                    <div class="btn-group">
+                      <button id="btn-play-slice" class="primary-cta" type="button">▶ 秒玩此爽点</button>
+                      <button id="btn-play-full" type="button">从头完整玩</button>
+                    </div>
+                    <div class="btn-group">
+                      <button id="btn-prev-clip" type="button">← 上一段</button>
+                      <button id="btn-next-clip" type="button">下一段 →</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div id="iframe-host" class="iframe-host" hidden></div>
+              <div id="edge-capsule" class="edge-capsule" hidden>
+                <button id="cap-exit" class="cap-primary" type="button">‹ 爽点流</button>
+                <button id="cap-next" type="button">下一款 ↓</button>
+                <button id="cap-full" type="button">完整战役</button>
+                <button id="cap-fold" type="button" title="折叠胶囊">⋯</button>
+              </div>
+            </div>
+
+            <aside class="feed-inspector">
+              <div>
+                <p class="kicker">当前分片档案</p>
+                <h2 id="game-title">尚未载入游戏</h2>
+                <p id="game-summary" class="muted">可直接使用内置样板游戏秒玩，或连接 GameWarsServer 云端拉取。</p>
+                <div id="game-facts" class="facts-grid"></div>
+              </div>
+              <div class="stack">
+                <div class="two-col">
+                  <button id="btn-prev-game" type="button">↑ 上一款 (↑)</button>
+                  <button id="btn-next-game" type="button">↓ 下一款 (↓)</button>
+                </div>
+                <p class="muted hint">快捷键：↑/↓ 切游戏 · ←/→ 切短片 · Enter 秒玩 · Esc 退回短片流 · 支持 Xbox/DualSense 手柄。</p>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <section id="panel-arcade" class="view-panel" hidden>
+          <div class="cards-grid">
+            <article class="card">
+              <h3>内容寻址 LRU 游戏块缓存仓（可随时回收）</h3>
+              <p class="muted">按 SHA-256 去重存储游戏分块与短片；正在游玩的游戏块自动锁定（Pinned），绝不误删。</p>
+              <div id="cache-stats-grid" class="facts-grid"></div>
+              <div class="form-row">
+                <label for="quota-select">桌面端缓存配额上限</label>
+                <select id="quota-select">
+                  <option value="4">4 GiB（轻量）</option>
+                  <option value="10">10 GiB（标准）</option>
+                  <option value="20" selected>20 GiB（PC 旗舰默认）</option>
+                  <option value="50">50 GiB（重度游廊）</option>
+                </select>
+                <button id="btn-apply-quota" type="button">应用配额</button>
+                <button id="btn-clear-cache" class="danger-btn" type="button">一键清理可淘汰游戏块</button>
+              </div>
+            </article>
+
+            <article class="card">
+              <h3>物理隔离永久存档仓（永不随缓存淘汰）</h3>
+              <p class="muted">玩家进度独立保存在 saves/ 分仓，清理上方 20 GiB 游戏块缓存不会丢失任何存档槽。</p>
+              <div class="form-row">
+                <input id="save-inspect-game" placeholder="输入 gameId（默认当前游戏）">
+                <button id="btn-inspect-saves" type="button">读取本地/云同步存档槽</button>
+              </div>
+              <div id="saves-list" class="list-box"></div>
+            </article>
+          </div>
+        </section>
+
+        <section id="panel-creator" class="view-panel" hidden>
+          <div class="cards-grid">
+            <article class="card">
+              <h3>本地分片游戏预算与二进制 MP4 探针校验</h3>
+              <p class="muted">由 Rust gamewars-core 直接校验 gamewars.game.json、1 GiB 总上限、25 MiB 爽点首跳预算与 10–15s MP4 mvhd 时长。</p>
+              <label class="field">游戏源码目录绝对路径
+                <input id="creator-src-dir" placeholder="例如：C:\Users\Public\Project\GameWarsClient\samples\sky-blade-bastion">
+              </label>
+              <label class="field">可选打包输出目录（留空则仅校验或直接导入本地游廊）
+                <input id="creator-out-dir" placeholder="可选：C:\Users\Public\nas_home\AI\GameEditor\linshi\out-bundle">
+              </label>
+              <div class="btn-group">
+                <button id="btn-verify-pack" class="primary-cta" type="button">校验 / 打包分片目录</button>
+                <button id="btn-import-sample" type="button">直接挂载进本地秒玩流</button>
+              </div>
+              <pre id="creator-report" class="code-box">等待选择目录执行校验…</pre>
+            </article>
+
+            <article class="card">
+              <h3>1 GiB 差量去重分块上传与提审（直连 GameWarsServer）</h3>
+              <p class="muted">仅上传服务端缺失的 SHA-256 分块，版本小改热更无需重复传输未变更大块资产。</p>
+              <label class="field">目标 Game UUID
+                <input id="upload-game-id" placeholder="GameWarsServer 中的 gameId UUID">
+              </label>
+              <div class="two-col">
+                <label class="field">Game Revision
+                  <input id="upload-game-rev" type="number" min="1" value="1">
+                </label>
+                <label class="field">新版本标签
+                  <input id="upload-ver-label" value="v1.0.0">
+                </label>
+              </div>
+              <button id="btn-upload-version" class="primary-cta" type="button">差量上传并提交爽点审核</button>
+              <pre id="upload-receipt" class="code-box">需先在「云同步与 NAccount」页配置登录凭据。</pre>
+            </article>
+          </div>
+        </section>
+
+        <section id="panel-cloud" class="view-panel" hidden>
+          <div class="cards-grid">
+            <article class="card">
+              <h3>GameWarsServer 云端网关地址</h3>
+              <label class="field">API Origin
+                <input id="api-origin-input" value="https://gamewars.yamiyu.com">
+              </label>
+              <div class="btn-group">
+                <button id="btn-save-origin" class="primary-cta" type="button">更新网关地址</button>
+                <button id="btn-pull-feed-now" type="button">立即拉取远端 #games 游戏流</button>
+              </div>
+            </article>
+
+            <article class="card">
+              <h3>NAccount OAuth2 S256 PKCE 与跨五端账户分仓</h3>
+              <p class="muted">连接身份后启用账户独立存档命名空间：游戏调用存档时按 CAS revision 同步云端（冲突自动备份至独立冲突仓，离线如实标记待同步）。</p>
+              <label class="field">NAccount 公开 Client ID（SPA / Native）
+                <input id="oauth-client-id-input" value="D95A55EBb9016D9A95bd20c9d19E01CEf8ae46B021C3990Ec053214D54E874e2">
+              </label>
+              <div class="btn-group">
+                <button id="btn-pkce-generate" type="button">生成 NAccount S256 PKCE 登录挑战</button>
+              </div>
+              <pre id="pkce-output" class="code-box" hidden></pre>
+              <label class="field">粘贴 OAuth 授权回调 URL（核验 state 并兑换令牌）
+                <input id="oauth-callback-input" placeholder="http://127.0.0.1:43821/oauth/callback?code=...&state=...">
+              </label>
+              <div class="btn-group">
+                <button id="btn-complete-oauth" type="button">兑换授权码并绑定身份</button>
+              </div>
+              <label class="field">或填入开发联调 Bearer 访问令牌（经 /v1/me 校验后绑定）
+                <input id="bearer-input" type="password" placeholder="粘贴已签发的 Bearer JWT">
+              </label>
+              <div class="btn-group">
+                <button id="btn-connect-token" class="primary-cta" type="button">验证并绑定身份</button>
+                <button id="btn-clear-token" type="button">退出本地会话</button>
+              </div>
+            </article>
+          </div>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>
