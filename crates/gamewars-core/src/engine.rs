@@ -5,7 +5,7 @@ use crate::auth::{
     PkceChallenge, DEFAULT_GAMEWARS_ORIGIN, DEFAULT_NACCOUNT_ISSUER, DEFAULT_NATIVE_CLIENT_ID,
 };
 use crate::auth_loopback::{open_system_browser, LoopbackOAuthListener};
-use crate::cloud::{GameWarsCloudClient, CloudError};
+use crate::cloud::{CloudError, FeedFetchOutcome, GameWarsCloudClient};
 pub use crate::engine_io::{parse_single_http_range, VfsResponse};
 use crate::feed::{
     ClipKindTag, FeedCatalogEntry, FeedClipCard, FeedGameItem, FeedSnapshot, SwipeFeedMachine,
@@ -81,6 +81,7 @@ pub(crate) struct ControlState {
     pub(crate) manifests: BTreeMap<String, RegisteredGameFiles>,
     pub(crate) local_publications: BTreeSet<String>,
     pub(crate) revoked_publications: BTreeSet<String>,
+    pub(crate) last_feed_etag: Option<(String, String)>,
     pub(crate) next_job_id: u64,
 }
 
@@ -126,6 +127,7 @@ impl GameWarsEngine {
                 manifests: BTreeMap::new(),
                 local_publications: BTreeSet::new(),
                 revoked_publications: BTreeSet::new(),
+                last_feed_etag: None,
                 next_job_id: 1,
             })),
             inflight_fetches: Arc::new(Mutex::new(BTreeMap::new())),
@@ -177,6 +179,7 @@ impl GameWarsEngine {
             ctrl.manifests.clear();
             ctrl.local_publications.clear();
             ctrl.revoked_publications.clear();
+            ctrl.last_feed_etag = None;
             ctrl.feed.replace_items(Vec::new());
             self.unwind_active_play_locked(&mut ctrl);
         }
@@ -394,19 +397,26 @@ impl GameWarsEngine {
     }
 
     pub fn sync_remote_feed(&self, orientation: Option<&str>) -> Result<FeedSnapshot, EngineError> {
-        let (client, expected_origin, expected_feed_gen, expected_play_gen) = {
+        let orient_key = orientation.unwrap_or("").trim().to_string();
+        let (client, expected_origin, expected_feed_gen, expected_play_gen, cached_etag) = {
             let ctrl = self.control.lock();
             if ctrl.feed.is_playing() {
                 return Err(EngineError::SessionRevoked("FEED_SYNC_SUPERSEDED".into()));
             }
+            let etag = ctrl
+                .last_feed_etag
+                .as_ref()
+                .filter(|(k, _)| k == &orient_key)
+                .map(|(_, tag)| tag.clone());
             (
                 ctrl.api_client.clone(),
                 ctrl.api_client.origin().to_string(),
                 ctrl.feed_generation,
                 ctrl.feed.play_generation(),
+                etag,
             )
         };
-        let fetched = client.fetch_feed(orientation)?;
+        let outcome = client.fetch_feed_conditional(orientation, cached_etag.as_deref())?;
         let mut ctrl = self.control.lock();
         if ctrl.api_client.origin() != expected_origin
             || ctrl.feed_generation != expected_feed_gen
@@ -414,8 +424,15 @@ impl GameWarsEngine {
         {
             return Err(EngineError::SessionRevoked("FEED_SYNC_SUPERSEDED".into()));
         }
+        let (fetched, next_etag) = match outcome {
+            FeedFetchOutcome::NotModified => {
+                return Ok(ctrl.feed.snapshot());
+            }
+            FeedFetchOutcome::Modified(bundle, etag) => (bundle, etag),
+        };
         self.unwind_active_play_locked(&mut ctrl);
         ctrl.feed_generation += 1;
+        ctrl.last_feed_etag = next_etag.map(|tag| (orient_key, tag));
         // 远端页不能覆盖显式本地导入；失败不变更目录，空页只移除远端卡。
         let local_items: Vec<_> = ctrl
             .feed
@@ -460,6 +477,7 @@ impl GameWarsEngine {
         let mut ctrl = self.control.lock();
         self.unwind_active_play_locked(&mut ctrl);
         ctrl.feed_generation += 1;
+        ctrl.last_feed_etag = None;
         ctrl.feed.replace_items(items);
         self.enqueue_current_card_prewarm_locked(&mut ctrl);
         ctrl.feed.snapshot()
@@ -533,11 +551,7 @@ impl GameWarsEngine {
                         .map(|(sha, _)| sha.clone())
                 };
                 let cached = cached_sha.is_some_and(|sha| self.storage.has_blob(&sha));
-                if cached
-                    || self
-                        .vfs_resolve_request(pub_id, rel_path, None, false)
-                        .is_ok()
-                {
+                if cached || self.vfs_prewarm_only(pub_id, rel_path).is_ok() {
                     warmed += 1;
                 }
             }
@@ -661,6 +675,7 @@ impl GameWarsEngine {
         ctrl.revoked_publications.insert(publication_id.to_string());
         ctrl.local_publications.remove(publication_id);
         ctrl.manifests.remove(publication_id);
+        ctrl.last_feed_etag = None;
         let (_, was_current) = ctrl.feed.evict_publication(publication_id);
         if was_current {
             self.resume_card_io(ctrl);

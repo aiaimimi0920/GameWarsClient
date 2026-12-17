@@ -7,9 +7,10 @@ use crate::engine::{EngineError, GameWarsEngine};
 use crate::manifest::{content_type_for_path, is_hex64, is_safe_relative_path, is_valid_object_id};
 use crate::saves::{derive_save_namespace, ExpectedLocalSave, SaveSlotRecord, SaveSyncState};
 use crate::scheduler::{IoPriority, SchedulerPermit};
-use crate::storage::{HashedBlob, StorageError};
+use crate::storage::StorageError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -125,6 +126,26 @@ impl GameWarsEngine {
         range_header: Option<&str>,
         head_only: bool,
     ) -> Result<VfsResponse, EngineError> {
+        self.vfs_resolve_inner(publication_id, rel_path, range_header, head_only, false)
+    }
+
+    pub(crate) fn vfs_prewarm_only(
+        &self,
+        publication_id: &str,
+        rel_path: &str,
+    ) -> Result<(), EngineError> {
+        self.vfs_resolve_inner(publication_id, rel_path, None, false, true)
+            .map(|_| ())
+    }
+
+    fn vfs_resolve_inner(
+        &self,
+        publication_id: &str,
+        rel_path: &str,
+        range_header: Option<&str>,
+        head_only: bool,
+        discard_body: bool,
+    ) -> Result<VfsResponse, EngineError> {
         if !is_valid_object_id(publication_id) {
             return Err(EngineError::InvalidInput(publication_id.to_string()));
         }
@@ -133,6 +154,7 @@ impl GameWarsEngine {
             return Err(EngineError::InvalidInput(clean_path.to_string()));
         }
         let mime = content_type_for_path(clean_path).to_string();
+        let skip_payload = head_only || discard_body;
 
         let (known_entry, trusted_manifest, client, expected_origin, feed_gen) = {
             let ctrl = self.control.lock();
@@ -168,7 +190,10 @@ impl GameWarsEngine {
             if is_hex64(sha) {
                 if let Some(total_size) = self.storage.blob_size(sha) {
                     let parsed_range = parse_single_http_range(range_header, total_size)?;
-                    match self.storage.read_blob_slice(sha, parsed_range, head_only) {
+                    match self
+                        .storage
+                        .read_blob_slice(sha, parsed_range, skip_payload)
+                    {
                         Ok(Some((bytes, total))) => {
                             verify_still_deliverable()?;
                             return Ok(VfsResponse::file(
@@ -243,7 +268,7 @@ impl GameWarsEngine {
             if let Some(total_size) = self.storage.blob_size(sha) {
                 let parsed_range = parse_single_http_range(range_header, total_size)?;
                 if let Some((bytes, total)) =
-                    self.storage.read_blob_slice(sha, parsed_range, head_only)?
+                    self.storage.read_blob_slice(sha, parsed_range, skip_payload)?
                 {
                     verify_still_deliverable()?;
                     return Ok(VfsResponse::file(
@@ -268,36 +293,45 @@ impl GameWarsEngine {
             SchedulerPermit::wrap(self.scheduler.clone(), IoPriority::P0ActiveGameVfs)
         };
 
-        let (full_bytes, upstream_sha) =
-            match client.fetch_published_file(publication_id, clean_path) {
-                Ok(res) => res,
-                Err(CloudError::PublicationRevoked(reason)) => {
-                    self.evict_unlisted_publication_if_generation(
-                        publication_id,
-                        &expected_origin,
-                        feed_gen,
-                    );
-                    verify_still_deliverable()?;
-                    return Err(EngineError::PublicationRevoked(reason));
-                }
-                Err(CloudError::AssetNotFound(msg)) => {
-                    return Err(EngineError::NotFound(msg));
-                }
-                Err(err) => return Err(EngineError::Cloud(err)),
-            };
+        let tmp_path = self.storage.next_unique_tmp_path("net");
+        let mut tmp_file = File::create(&tmp_path)
+            .map_err(|e| EngineError::Storage(StorageError::Io(e.to_string())))?;
+        let fetch_res =
+            client.fetch_published_file_to_writer(publication_id, clean_path, &mut tmp_file);
+        drop(tmp_file);
 
-        let blob = HashedBlob::new(&full_bytes);
-        let sha = blob.sha();
-        let total = full_bytes.len() as u64;
+        let (sha, total, upstream_sha) = match fetch_res {
+            Ok(res) => res,
+            Err(CloudError::PublicationRevoked(reason)) => {
+                let _ = fs::remove_file(&tmp_path);
+                self.evict_unlisted_publication_if_generation(
+                    publication_id,
+                    &expected_origin,
+                    feed_gen,
+                );
+                verify_still_deliverable()?;
+                return Err(EngineError::PublicationRevoked(reason));
+            }
+            Err(CloudError::AssetNotFound(msg)) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(EngineError::NotFound(msg));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(EngineError::Cloud(err));
+            }
+        };
 
         if let Some((ref expected_sha, expected_size)) = known_entry {
-            if sha != expected_sha {
+            if &sha != expected_sha {
+                let _ = fs::remove_file(&tmp_path);
                 return Err(EngineError::IntegrityViolation(format!(
                     "{clean_path}: expected sha {expected_sha}, got {sha}"
                 )));
             }
             if let Some(exp_sz) = expected_size {
                 if total != exp_sz {
+                    let _ = fs::remove_file(&tmp_path);
                     return Err(EngineError::IntegrityViolation(format!(
                         "{clean_path}: expected size {exp_sz}, got {total}"
                     )));
@@ -305,15 +339,20 @@ impl GameWarsEngine {
             }
         }
         if let Some(ref hdr_sha) = upstream_sha {
-            if is_hex64(hdr_sha) && hdr_sha != sha {
+            if is_hex64(hdr_sha) && hdr_sha != &sha {
+                let _ = fs::remove_file(&tmp_path);
                 return Err(EngineError::IntegrityViolation(format!(
                     "{clean_path}: upstream header sha mismatch"
                 )));
             }
         }
 
-        verify_still_deliverable()?;
-        self.storage.put_hashed_blob(&blob, Some(publication_id))?;
+        if let Err(err) = verify_still_deliverable() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        self.storage
+            .commit_verified_tmp_file(&tmp_path, &sha, total, Some(publication_id))?;
         {
             let mut ctrl = self.control.lock();
             if ctrl.revoked_publications.contains(publication_id) {
@@ -328,20 +367,36 @@ impl GameWarsEngine {
                 .entry(publication_id.to_string())
                 .or_default()
                 .files
-                .insert(clean_path.to_string(), (sha.to_owned(), Some(total)));
+                .insert(clean_path.to_string(), (sha.clone(), Some(total)));
         }
 
         let parsed_range = parse_single_http_range(range_header, total)?;
-        let mut response = VfsResponse::file(sha, mime, total, parsed_range, false, Vec::new());
-        if !head_only {
-            response.body = match parsed_range {
-                Some((start, end)) if end - start + 1 < total => {
-                    full_bytes[start as usize..=end as usize].to_vec()
-                }
-                _ => full_bytes,
-            };
+        if skip_payload {
+            return Ok(VfsResponse::file(
+                &sha,
+                mime,
+                total,
+                parsed_range,
+                false,
+                Vec::new(),
+            ));
         }
-        Ok(response)
+        let body = match self.storage.read_blob_slice(&sha, parsed_range, false)? {
+            Some((bytes, _)) => bytes,
+            None => {
+                return Err(EngineError::Storage(StorageError::Io(
+                    "committed_blob_missing_immediately".into(),
+                )));
+            }
+        };
+        Ok(VfsResponse::file(
+            &sha,
+            mime,
+            total,
+            parsed_range,
+            false,
+            body,
+        ))
     }
 
     fn verify_bound_session_ticket(

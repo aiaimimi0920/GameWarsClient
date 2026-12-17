@@ -458,6 +458,90 @@ impl DiskStorageManager {
         self.put_hashed_blob_inner(blob, pin_for_publication, true)
     }
 
+    /// 将已流式写入同分区 `tmp/` 且已校验 SHA-256 与长度的临时文件原子迁入内容寻址仓（全程零整块内存驻留）。
+    pub fn commit_verified_tmp_file(
+        &self,
+        tmp_path: &Path,
+        verified_sha256: &str,
+        total_size: u64,
+        pin_for_publication: Option<&str>,
+    ) -> Result<Vec<String>, StorageError> {
+        if !is_hex64(verified_sha256) || total_size == 0 {
+            let _ = fs::remove_file(tmp_path);
+            return Err(StorageError::InvalidIdentifier(
+                verified_sha256.to_string(),
+            ));
+        }
+        if self.has_blob(verified_sha256) {
+            let _ = fs::remove_file(tmp_path);
+            let mut idx = self.index.lock();
+            if idx
+                .blobs
+                .get(verified_sha256)
+                .is_some_and(|m| m.last_touch < idx.clock)
+            {
+                idx.clock += 1;
+                let clk = idx.clock;
+                if let Some(meta) = idx.blobs.get_mut(verified_sha256) {
+                    meta.last_touch = clk;
+                }
+            }
+            if let Some(pub_id) = pin_for_publication {
+                if idx.active_pin_publication.as_deref() == Some(pub_id) {
+                    idx.pinned_blobs.insert(verified_sha256.to_string());
+                }
+            }
+            return Ok(Vec::new());
+        }
+
+        let evicted = match self.reserve_and_evict_until_fits(total_size) {
+            Ok(ev) => ev,
+            Err(err) => {
+                let _ = fs::remove_file(tmp_path);
+                return Err(err);
+            }
+        };
+        let dst = self.blob_path(verified_sha256);
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                let _ = fs::remove_file(tmp_path);
+                self.release_reservation(total_size);
+                return Err(StorageError::Io(e.to_string()));
+            }
+        }
+        if let Err(e) = fs::rename(tmp_path, &dst) {
+            let _ = fs::remove_file(tmp_path);
+            if !dst.is_file() {
+                self.release_reservation(total_size);
+                return Err(StorageError::Io(e.to_string()));
+            }
+        }
+
+        {
+            let mut idx = self.index.lock();
+            idx.reserved_bytes = idx.reserved_bytes.saturating_sub(total_size);
+            idx.clock += 1;
+            let clk = idx.clock;
+            if let Some(prev) = idx.blobs.insert(
+                verified_sha256.to_string(),
+                PersistedBlobMeta {
+                    size: total_size,
+                    last_touch: clk,
+                },
+            ) {
+                idx.used_bytes = idx.used_bytes.saturating_sub(prev.size);
+            }
+            idx.used_bytes = idx.used_bytes.saturating_add(total_size);
+            if let Some(pub_id) = pin_for_publication {
+                if idx.active_pin_publication.as_deref() == Some(pub_id) {
+                    idx.pinned_blobs.insert(verified_sha256.to_string());
+                }
+            }
+        }
+        self.persist_index_snapshot()?;
+        Ok(evicted)
+    }
+
     /// 批量导入本地样本分块：所有新块落盘后仅合并执行一次 `cache-index.json` 原子序列化落盘，消除 O(N^2) 索引重写放大。
     pub fn put_blobs_from_paths_batch<'a, I>(&self, entries: I) -> Result<usize, StorageError>
     where

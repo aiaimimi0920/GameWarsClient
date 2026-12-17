@@ -184,6 +184,11 @@ fn missing_or_truncated_prewarm_fetches_and_still_verifies_content() {
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(warmed, usize::from(!bad_upstream));
         assert_eq!(engine.storage.has_blob(&sha), !bad_upstream);
+        assert_eq!(
+            engine.storage.payload_bytes_read.load(Ordering::Relaxed),
+            0,
+            "冷回源流式落盘预热不得将已落盘块再读回内存"
+        );
         if !bad_upstream {
             assert_eq!(
                 engine
@@ -222,4 +227,64 @@ fn prewarm_respects_budget_play_mode_and_revocation_even_on_cache_hits() {
     assert_eq!(engine.prewarm_step(4), 0);
     assert_eq!(engine.storage.payload_bytes_read.load(Ordering::Relaxed), 0);
     assert_eq!(engine.scheduler.lock().inflight_counts(), (0, 0));
+}
+
+#[test]
+fn feed_sync_conditional_etag_304_skips_reparse_and_preserves_feed_generation() {
+    let dir = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let engine = GameWarsEngine::new(
+        dir.path(),
+        1024 * 1024,
+        "test",
+        Some(format!("http://{address}")),
+    )
+    .unwrap();
+
+    let server = std::thread::spawn(move || {
+        let mut saw_inm = false;
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut req = Vec::new();
+            let mut byte = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                req.push(byte[0]);
+            }
+            let req_str = String::from_utf8_lossy(&req);
+            if idx == 0 {
+                let payload = r#"{"items":[{"publicationId":"pub-etag-1","gameId":"game-1","versionId":"ver-1","slug":"sky-blade","label":"v1","title":"Sky","summary":"","orientation":"landscape","controls":["touch"],"entryPath":"index.html","totalBytes":128,"bootFiles":["index.html"],"overviewClip":null,"climaxSlices":[{"id":"s1","title":"S1","loadoutTags":["Tag"],"clipPath":"c.mp4","clipUrl":"/v1/games/play/pub-etag-1/c.mp4","durationMs":11000,"preloadFiles":[],"preloadBytes":128,"presetPath":"p.json"}],"defaultSliceId":"s1","files":[{"path":"index.html","sha256":"1111111111111111111111111111111111111111111111111111111111111111","size":128}]}],"nextAfter":null}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"feed-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                )
+                .unwrap();
+            } else {
+                saw_inm = req_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("if-none-match:") && l.contains("\"feed-v1\""));
+                write!(
+                    stream,
+                    "HTTP/1.1 304 Not Modified\r\nETag: \"feed-v1\"\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        }
+        saw_inm
+    });
+
+    let snap1 = engine.sync_remote_feed(None).unwrap();
+    assert_eq!(snap1.total_games, 1);
+    let gen_after_first = engine.control.lock().feed_generation;
+
+    let snap2 = engine.sync_remote_feed(None).unwrap();
+    assert_eq!(snap2.total_games, 1);
+    assert_eq!(engine.control.lock().feed_generation, gen_after_first);
+    assert!(server.join().unwrap(), "第二次刷新必须携带 If-None-Match 协商头");
 }

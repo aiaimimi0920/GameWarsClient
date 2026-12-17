@@ -924,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "gamewars-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dirs 6.0.0",
  "gamewars-core",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "gamewars-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "gamewars-desktop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dirs 6.0.0",
  "gamewars-core",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "gamewars-ffi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "gamewars-core",
  "jni",

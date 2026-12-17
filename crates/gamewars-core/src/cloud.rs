@@ -116,6 +116,12 @@ pub struct FetchedFeedBundle {
     pub authorized_files: BTreeMap<String, BTreeMap<String, (String, u64)>>,
 }
 
+#[derive(Debug, Clone)]
+pub enum FeedFetchOutcome {
+    Modified(FetchedFeedBundle, Option<String>),
+    NotModified,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteSaveResponse {
@@ -295,6 +301,20 @@ impl GameWarsCloudClient {
     }
 
     pub fn fetch_feed(&self, orientation: Option<&str>) -> Result<FetchedFeedBundle, CloudError> {
+        match self.fetch_feed_conditional(orientation, None)? {
+            FeedFetchOutcome::Modified(bundle, _) => Ok(bundle),
+            FeedFetchOutcome::NotModified => Ok(FetchedFeedBundle {
+                items: Vec::new(),
+                authorized_files: BTreeMap::new(),
+            }),
+        }
+    }
+
+    pub fn fetch_feed_conditional(
+        &self,
+        orientation: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<FeedFetchOutcome, CloudError> {
         let mut url = self.build_url(["v1", "games", "feed"])?;
         {
             let mut qp = url.query_pairs_mut();
@@ -303,8 +323,21 @@ impl GameWarsCloudClient {
                 qp.append_pair("orientation", o);
             }
         }
-        let resp = match self.agent.get(url.as_str()).call() {
+        let mut req = self.agent.get(url.as_str());
+        let has_conditional = if let Some(tag) = if_none_match.filter(|s| !s.trim().is_empty()) {
+            req = req.set("If-None-Match", tag);
+            true
+        } else {
+            false
+        };
+        let resp = match req.call() {
+            Ok(r) if has_conditional && r.status() == 304 => {
+                return Ok(FeedFetchOutcome::NotModified);
+            }
             Ok(r) => r,
+            Err(ureq::Error::Status(304, _)) if has_conditional => {
+                return Ok(FeedFetchOutcome::NotModified);
+            }
             Err(ureq::Error::Status(code, r)) => {
                 return Err(Self::parse_api_error(
                     code,
@@ -313,6 +346,10 @@ impl GameWarsCloudClient {
             }
             Err(ureq::Error::Transport(t)) => return Err(CloudError::Transport(t.to_string())),
         };
+        let response_etag = resp
+            .header("ETag")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let raw = resp
             .into_string()
             .map_err(|e| CloudError::Transport(e.to_string()))?;
@@ -404,10 +441,13 @@ impl GameWarsCloudClient {
                 default_climax_slice_id: r.default_slice_id,
             });
         }
-        Ok(FetchedFeedBundle {
-            items,
-            authorized_files,
-        })
+        Ok(FeedFetchOutcome::Modified(
+            FetchedFeedBundle {
+                items,
+                authorized_files,
+            },
+            response_etag,
+        ))
     }
 
     pub fn pull_cloud_save(
