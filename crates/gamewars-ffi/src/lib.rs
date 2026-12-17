@@ -5,9 +5,10 @@ pub mod registry;
 #[cfg(test)]
 mod tests {
     use super::c_api::{
-        gamewars_engine_delete_slot_json, gamewars_engine_enter_play_json,
-        gamewars_engine_exit_play_session_json, gamewars_engine_free,
-        gamewars_engine_import_sample_json, gamewars_engine_jump_to_publication,
+        gamewars_engine_delete_session_slot_json, gamewars_engine_delete_slot_json,
+        gamewars_engine_enter_play_json, gamewars_engine_exit_play_session_json,
+        gamewars_engine_free, gamewars_engine_import_sample_json,
+        gamewars_engine_jump_to_publication, gamewars_engine_list_session_saves_json,
         gamewars_engine_load_session_slot_json, gamewars_engine_new,
         gamewars_engine_save_session_slot_json, gamewars_engine_save_slot_json,
         gamewars_engine_set_bearer_token_json, gamewars_engine_status_json,
@@ -113,6 +114,22 @@ mod tests {
             assert_eq!(load_sess_val["ok"], true);
             assert_eq!(load_sess_val["result"]["data"]["bestScore"], 31200);
             gamewars_string_free(load_sess_ptr);
+
+            let list_sess_ptr = gamewars_engine_list_session_saves_json(handle, sid_c.as_ptr());
+            let list_sess_val: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(list_sess_ptr).to_str().unwrap()).unwrap();
+            assert_eq!(list_sess_val["ok"], true);
+            assert_eq!(list_sess_val["result"].as_array().unwrap().len(), 1);
+            assert_eq!(list_sess_val["result"][0]["slot"], "best-run");
+            gamewars_string_free(list_sess_ptr);
+
+            let del_sess_ptr =
+                gamewars_engine_delete_session_slot_json(handle, sid_c.as_ptr(), slot_c.as_ptr());
+            let del_sess_val: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(del_sess_ptr).to_str().unwrap()).unwrap();
+            assert_eq!(del_sess_val["ok"], true);
+            assert_eq!(del_sess_val["result"]["deleted"], true);
+            gamewars_string_free(del_sess_ptr);
 
             // 身份切换后，原 C-ABI sessionId 立即失效，绝不允许跨账户写新仓或读旧仓
             let new_tok = CString::new("local-user-b").unwrap();

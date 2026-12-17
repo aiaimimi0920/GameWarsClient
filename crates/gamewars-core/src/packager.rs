@@ -283,19 +283,24 @@ fn stream_hash_and_probe_file(
     })
 }
 
-/// 纯 Rust 本地分片游戏目录无跟随快照扫描、多核 64 KiB 流式哈希、稀疏 MP4 视频轨探针与内容寻址打包。
-pub fn pack_game_directory(
-    source_dir: &Path,
-    out_dir: Option<&Path>,
-) -> Result<(PackedGameBundle, BTreeMap<String, PathBuf>), ManifestError> {
+/// 无跟随校验源码根目录及 `gamewars.game.json`（禁止符号链接/重解析点，强制 `<= 256 KiB` 体积上限）。
+pub(crate) fn read_manifest_from_source_dir(source_dir: &Path) -> Result<GameManifest, ManifestError> {
     let root_meta = ensure_not_symlink_or_reparse(source_dir, "source_dir")?;
     if !root_meta.is_dir() {
         return Err(ManifestError::InvalidPath("source_dir".into()));
     }
     let manifest_path = source_dir.join("gamewars.game.json");
     let manifest_bytes = read_bounded_file(&manifest_path, "gamewars.game.json", 256 * 1024)?;
-    let manifest: GameManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| ManifestError::IoMessage(format!("解析 gamewars.game.json 失败: {e}")))?;
+    serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| ManifestError::IoMessage(format!("解析 gamewars.game.json 失败: {e}")))
+}
+
+/// 纯 Rust 本地分片游戏目录无跟随快照扫描、多核 64 KiB 流式哈希、稀疏 MP4 视频轨探针与内容寻址打包。
+pub fn pack_game_directory(
+    source_dir: &Path,
+    out_dir: Option<&Path>,
+) -> Result<(PackedGameBundle, BTreeMap<String, PathBuf>), ManifestError> {
+    let manifest = read_manifest_from_source_dir(source_dir)?;
 
     let mut discovered = Vec::new();
     let mut running_meta_bytes = 0u64;

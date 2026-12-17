@@ -156,6 +156,9 @@ impl AccountSaveStore {
             normalize_save_id(slot)
         );
         let mut map = self.slot_locks.lock();
+        if map.len() > 512 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         map.entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()

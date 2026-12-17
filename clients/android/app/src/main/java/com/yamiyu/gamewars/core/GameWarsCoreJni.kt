@@ -72,6 +72,22 @@ object GameWarsCoreJni {
     ): String
 
     @JvmStatic
+    external fun nativeDeleteSessionSlotJson(
+        handle: Long,
+        sessionId: String,
+        slot: String,
+    ): String
+
+    @JvmStatic
+    external fun nativeListSessionSavesJson(
+        handle: Long,
+        sessionId: String,
+    ): String
+
+    @JvmStatic
+    external fun nativeDeleteSlotJson(handle: Long, gameId: String, slot: String): String
+
+    @JvmStatic
     external fun nativeSaveSlotJson(
         handle: Long,
         gameId: String,

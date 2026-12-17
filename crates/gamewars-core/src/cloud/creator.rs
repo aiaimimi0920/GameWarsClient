@@ -2,7 +2,7 @@
 
 use super::{CloudError, GameWarsCloudClient};
 use crate::manifest::{
-    is_valid_object_id, pack_game_directory, GameManifest, Orientation, MAX_SINGLE_FILE_BYTES,
+    is_valid_object_id, pack_game_directory, Orientation, MAX_SINGLE_FILE_BYTES,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -153,21 +153,14 @@ impl GameWarsCloudClient {
         serde_json::from_str(&raw).map_err(|e| CloudError::InvalidJson(e.to_string()))
     }
 
-    /// 读取源码目录 `gamewars.game.json`，若当前账号名下已有同 `slug` 游戏则直接复用其最新 `id` 与 `revision`，否则自动创建。
+    /// 读取源码目录 `gamewars.game.json`（含无符号链接与 256 KiB 限额保护），若当前账号名下已有同 `slug` 游戏则直接复用其最新 `id` 与 `revision`，否则自动创建。
     pub fn ensure_game_for_source(
         &self,
         bearer_token: &str,
         source_dir: &Path,
     ) -> Result<RemoteCreatorGame, CloudError> {
-        let manifest_path = source_dir.join("gamewars.game.json");
-        let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
-            CloudError::Manifest(format!(
-                "读取清单 {} 失败: {e}",
-                manifest_path.display()
-            ))
-        })?;
-        let manifest: GameManifest = serde_json::from_str(&manifest_raw)
-            .map_err(|e| CloudError::Manifest(format!("解析 gamewars.game.json 失败: {e}")))?;
+        let manifest = crate::packager::read_manifest_from_source_dir(source_dir)
+            .map_err(|e| CloudError::Manifest(e.to_string()))?;
 
         let existing = self.list_my_games(bearer_token)?;
         if let Some(found) = existing.into_iter().find(|g| g.slug == manifest.slug) {
@@ -244,7 +237,13 @@ impl GameWarsCloudClient {
         label: &str,
         source_dir: &Path,
     ) -> Result<UploadVersionReceipt, CloudError> {
-        if !is_valid_object_id(game_id) || label.trim().is_empty() || label.len() > 48 {
+        let valid_label = !label.is_empty()
+            && label.len() <= 64
+            && label.as_bytes()[0].is_ascii_alphanumeric()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !is_valid_object_id(game_id) || !valid_label {
             return Err(CloudError::InvalidEndpoint(
                 "invalid_game_id_or_label".into(),
             ));

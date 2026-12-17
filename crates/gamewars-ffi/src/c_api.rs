@@ -488,6 +488,25 @@ pub unsafe extern "C" fn gamewars_engine_delete_session_slot_json(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn gamewars_engine_list_session_saves_json(
+    handle: *const GameWarsEngineHandle,
+    session_id: *const c_char,
+) -> *mut c_char {
+    guard_ffi(ptr::null_mut(), || {
+        let Some(engine) = get_engine(handle_to_id(handle)) else {
+            return json_err("INVALID_OR_CLOSED_HANDLE");
+        };
+        let Some(sid) = opt_cstr(session_id) else {
+            return json_err("INVALID_ARGUMENTS");
+        };
+        match engine.list_session_saves(sid) {
+            Ok(items) => json_ok(&items),
+            Err(e) => json_err(e),
+        }
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn gamewars_engine_social_json(
     handle: *const GameWarsEngineHandle,
     auth_generation: u64,

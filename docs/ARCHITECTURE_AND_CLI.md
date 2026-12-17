@@ -1,6 +1,6 @@
 # GameWarsClient 跨五端架构与 `gamewars-cli` 创作者工作流
 
-本文档说明 `GameWarsClient v0.7.0` 的五端核心状态流转、NAccount 原生 OAuth2 `S256` PKCE 登录回路，以及 `gamewars-cli` 创作者从本地校验到上架发布的全流程命令。
+本文档说明 `GameWarsClient v0.8.0` 的五端核心状态流转、NAccount 原生 OAuth2 `S256` PKCE 登录回路，以及 `gamewars-cli` 创作者从本地校验到上架发布的全流程命令。
 
 ## 1. 五端共享核心引擎（`gamewars-core`）
 

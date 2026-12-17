@@ -330,10 +330,32 @@ class SingleGameWebViewPool(
 
     fun sendLifecycle(state: String) {
         val wv = _webView ?: return
+        val safeState = if (state == "pause") "pause" else "resume"
+        val mount = currentMount()
         if (state == "pause") {
+            if (mount != null && mount.bootstrapped) {
+                mount.handshakeReplyProxy?.postMessage(
+                    JSONObject()
+                        .put("protocol", "gamewars-bridge-v1")
+                        .put("sessionId", mount.ticket.sessionId)
+                        .put("type", "gamewars:lifecycle")
+                        .put("state", safeState)
+                        .toString(),
+                )
+            }
             wv.onPause()
-        } else if (state == "resume" && currentMount() != null) {
+        } else if (state == "resume" && mount != null) {
             wv.onResume()
+            if (mount.bootstrapped) {
+                mount.handshakeReplyProxy?.postMessage(
+                    JSONObject()
+                        .put("protocol", "gamewars-bridge-v1")
+                        .put("sessionId", mount.ticket.sessionId)
+                        .put("type", "gamewars:lifecycle")
+                        .put("state", safeState)
+                        .toString(),
+                )
+            }
         }
     }
 
@@ -412,6 +434,11 @@ class SingleGameWebViewPool(
                     }
                     presetObj = parsedPreset
                 }
+                val initialRaw = GameWarsCoreJni.nativeLoadSessionSlotJson(handle, ticket.sessionId, "progress")
+                val initialSaveObj = runCatching { JSONObject(initialRaw) }.getOrNull()
+                    ?.optJSONObject("result")
+                    ?.opt("data")
+                    ?: JSONObject.NULL
                 val ctx = JSONObject()
                     .put("sessionId", ticket.sessionId)
                     .put("mode", ticket.mode)
@@ -420,6 +447,7 @@ class SingleGameWebViewPool(
                     .put("loadoutTags", JSONArray(if (ticket.mode == "full") emptyList<String>() else ticket.loadoutTags))
                     .put("presetPath", ticket.presetPath)
                     .put("preset", presetObj)
+                    .put("initialSave", initialSaveObj)
                 mainHandler.post {
                     if (!destroyed && verifyBootstrappedDocument(ticket.sessionId, docToken, replyProxy) != null) {
                         val payload = JSONObject()
@@ -467,7 +495,9 @@ class SingleGameWebViewPool(
                 val reqId = msg.optString("reqId")
                 if (reqId.isEmpty()) return
                 val slot = msg.optString("slot", "progress").take(64)
-                val dataJson = msg.optJSONObject("data")?.toString() ?: "{}"
+                val rawVal = if (msg.has("data")) msg.opt("data") else JSONObject.NULL
+                val wrapped = JSONArray().put(rawVal ?: JSONObject.NULL).toString()
+                val dataJson = if (wrapped.length >= 2) wrapped.substring(1, wrapped.length - 1) else "null"
                 ioExecutor.execute {
                     val handle = engineHandleProvider()
                     if (handle <= 0L) return@execute
@@ -509,6 +539,66 @@ class SingleGameWebViewPool(
                                 .put("slot", slot)
                                 .put("revision", rec?.optInt("revision", 0) ?: 0)
                                 .put("data", rec?.opt("data") ?: JSONObject.NULL)
+                                .put("error", err),
+                        )
+                    }
+                }
+            }
+            "gamewars:delete-save" -> {
+                val reqId = msg.optString("reqId")
+                if (reqId.isEmpty()) return
+                val slot = msg.optString("slot", "progress").take(64)
+                ioExecutor.execute {
+                    val handle = engineHandleProvider()
+                    if (handle <= 0L) return@execute
+                    val delRaw = GameWarsCoreJni.nativeDeleteSessionSlotJson(handle, ticket.sessionId, slot)
+                    val parsed = runCatching { JSONObject(delRaw) }.getOrNull()
+                    val ok = parsed?.optBoolean("ok") == true
+                    val deleted = parsed?.optJSONObject("result")?.optBoolean("deleted", false) == true
+                    val err = parsed?.optString("error", "").orEmpty()
+                    mainHandler.post {
+                        replyIfStillAuthorized(
+                            JSONObject()
+                                .put("type", "gamewars:delete-save:ack")
+                                .put("reqId", reqId)
+                                .put("ok", ok)
+                                .put("slot", slot)
+                                .put("deleted", deleted)
+                                .put("error", err),
+                        )
+                    }
+                }
+            }
+            "gamewars:list-saves" -> {
+                val reqId = msg.optString("reqId")
+                if (reqId.isEmpty()) return
+                ioExecutor.execute {
+                    val handle = engineHandleProvider()
+                    if (handle <= 0L) return@execute
+                    val listRaw = GameWarsCoreJni.nativeListSessionSavesJson(handle, ticket.sessionId)
+                    val parsed = runCatching { JSONObject(listRaw) }.getOrNull()
+                    val ok = parsed?.optBoolean("ok") == true
+                    val arr = parsed?.optJSONArray("result")
+                    val items = JSONArray()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val row = arr.optJSONObject(i) ?: continue
+                            items.put(
+                                JSONObject()
+                                    .put("slot", row.optString("slot", ""))
+                                    .put("revision", row.optInt("revision", 0))
+                                    .put("updatedAt", row.optLong("updatedAtMs", 0L)),
+                            )
+                        }
+                    }
+                    val err = parsed?.optString("error", "").orEmpty()
+                    mainHandler.post {
+                        replyIfStillAuthorized(
+                            JSONObject()
+                                .put("type", "gamewars:list-saves:ack")
+                                .put("reqId", reqId)
+                                .put("ok", ok)
+                                .put("items", items)
                                 .put("error", err),
                         )
                     }

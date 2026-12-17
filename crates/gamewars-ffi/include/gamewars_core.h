@@ -110,6 +110,10 @@ char* gamewars_engine_delete_session_slot_json(
     const char* session_id,
     const char* slot
 );
+char* gamewars_engine_list_session_saves_json(
+    const GameWarsEngineHandle* handle,
+    const char* session_id
+);
 char* gamewars_engine_social_json(
     const GameWarsEngineHandle* handle,
     uint64_t auth_generation,

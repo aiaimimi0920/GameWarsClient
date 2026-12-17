@@ -479,6 +479,9 @@ public final class GameWarsWebRuntime: NSObject, WKNavigationDelegate {
                     }
                     presetObj = parsed
                 }
+                let rawInitial = core.loadSessionSlotRaw(sessionId: ticket.sessionId, slot: "progress")
+                let parsedInitial = (try? JSONSerialization.jsonObject(with: Data(rawInitial.utf8))) as? [String: Any]
+                let initialSaveObj: Any = ((parsedInitial?["result"] as? [String: Any])?["data"]) ?? NSNull()
                 let context: [String: Any] = [
                     "sessionId": ticket.sessionId,
                     "mode": ticket.mode,
@@ -486,7 +489,8 @@ public final class GameWarsWebRuntime: NSObject, WKNavigationDelegate {
                     "sliceTitle": ticket.sliceTitle,
                     "loadoutTags": ticket.mode == "full" ? [] : ticket.loadoutTags,
                     "presetPath": ticket.presetPath,
-                    "preset": presetObj
+                    "preset": presetObj,
+                    "initialSave": initialSaveObj
                 ]
                 DispatchQueue.main.async {
                     guard let self,
@@ -545,9 +549,9 @@ public final class GameWarsWebRuntime: NSObject, WKNavigationDelegate {
                 return
             }
             let slot = String(((body["slot"] as? String) ?? "progress").prefix(64))
-            let dataObj = body["data"] ?? [:]
-            guard JSONSerialization.isValidJSONObject(dataObj),
-                  let rawData = try? JSONSerialization.data(withJSONObject: dataObj),
+            let dataObj = body["data"] ?? NSNull()
+            guard JSONSerialization.isValidJSONObject([dataObj]),
+                  let rawData = try? JSONSerialization.data(withJSONObject: dataObj, options: [.fragmentsAllowed]),
                   rawData.count <= Self.maxBridgePayloadBytes,
                   let dataJson = String(data: rawData, encoding: .utf8) else {
                 replyHandler([
@@ -621,6 +625,79 @@ public final class GameWarsWebRuntime: NSObject, WKNavigationDelegate {
                         "slot": slot,
                         "revision": (rec?["revision"] as? Int) ?? 0,
                         "data": rec?["data"] ?? NSNull(),
+                        "error": errMsg
+                    ], nil)
+                }
+            }
+
+        case "gamewars:delete-save":
+            guard let reqId = body["reqId"] as? String, !reqId.isEmpty else {
+                replyHandler(nil, "MISSING_REQ_ID")
+                return
+            }
+            let slot = String(((body["slot"] as? String) ?? "progress").prefix(64))
+            vfsQueue.async { [weak self, core] in
+                let raw = core.deleteSessionSlotRaw(sessionId: ticket.sessionId, slot: slot)
+                let parsed = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+                let ok = (parsed?["ok"] as? Bool) == true
+                let deleted = ((parsed?["result"] as? [String: Any])?["deleted"] as? Bool) == true
+                let errMsg = (parsed?["error"] as? String) ?? ""
+                DispatchQueue.main.async {
+                    guard let self,
+                          self.verifyBootstrappedDocument(
+                              incomingSessionId: ticket.sessionId,
+                              incomingDocToken: docToken
+                          ) != nil else {
+                        replyHandler(nil, "GAMEWARS_SESSION_EXPIRED")
+                        return
+                    }
+                    replyHandler([
+                        "protocol": "gamewars-bridge-v1",
+                        "sessionId": ticket.sessionId,
+                        "type": "gamewars:delete-save:ack",
+                        "reqId": reqId,
+                        "ok": ok,
+                        "slot": slot,
+                        "deleted": deleted,
+                        "error": errMsg
+                    ], nil)
+                }
+            }
+
+        case "gamewars:list-saves":
+            guard let reqId = body["reqId"] as? String, !reqId.isEmpty else {
+                replyHandler(nil, "MISSING_REQ_ID")
+                return
+            }
+            vfsQueue.async { [weak self, core] in
+                let raw = core.listSessionSavesRaw(sessionId: ticket.sessionId)
+                let parsed = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+                let ok = (parsed?["ok"] as? Bool) == true
+                let rows = (parsed?["result"] as? [[String: Any]]) ?? []
+                let items: [[String: Any]] = rows.map { row in
+                    [
+                        "slot": (row["slot"] as? String) ?? "",
+                        "revision": (row["revision"] as? Int) ?? 0,
+                        "updatedAt": (row["updatedAtMs"] as? Int64) ?? 0
+                    ]
+                }
+                let errMsg = (parsed?["error"] as? String) ?? ""
+                DispatchQueue.main.async {
+                    guard let self,
+                          self.verifyBootstrappedDocument(
+                              incomingSessionId: ticket.sessionId,
+                              incomingDocToken: docToken
+                          ) != nil else {
+                        replyHandler(nil, "GAMEWARS_SESSION_EXPIRED")
+                        return
+                    }
+                    replyHandler([
+                        "protocol": "gamewars-bridge-v1",
+                        "sessionId": ticket.sessionId,
+                        "type": "gamewars:list-saves:ack",
+                        "reqId": reqId,
+                        "ok": ok,
+                        "items": items,
                         "error": errMsg
                     ], nil)
                 }

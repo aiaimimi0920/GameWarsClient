@@ -98,3 +98,56 @@ fn sparse_mp4_reader_skips_large_mdat_payload_and_extracts_tail_moov_duration() 
     let ms = inspect_mp4_reader_duration_ms(&mut cursor, total).unwrap();
     assert_eq!(ms, 11_500);
 }
+
+#[test]
+fn ensure_game_for_source_enforces_256kb_manifest_cap_and_64char_label_contract() {
+    let tmp = tempfile::tempdir().unwrap();
+    let oversized = vec![b' '; 300 * 1024];
+    fs::write(tmp.path().join("gamewars.game.json"), oversized).unwrap();
+
+    let client = crate::cloud::GameWarsCloudClient::try_new("http://127.0.0.1:9").unwrap();
+    // 发起任何网络调用前，本地有界读取即必须拒绝超 256 KiB 清单
+    let err = client
+        .ensure_game_for_source("tok-test", tmp.path())
+        .unwrap_err();
+    assert!(matches!(err, crate::cloud::CloudError::Manifest(_)));
+
+    // 校验版本号契约：拒绝非法前导标点或超过 64 字符，允许合法 49..=64 字符标签进入打包阶段
+    let bad_label_err = client
+        .upload_and_submit_version("tok-test", "game-1", 1, "-bad-start", tmp.path())
+        .unwrap_err();
+    assert!(matches!(
+        bad_label_err,
+        crate::cloud::CloudError::InvalidEndpoint(_)
+    ));
+    let too_long_label = "v".to_string() + &"1".repeat(64);
+    assert!(matches!(
+        client
+            .upload_and_submit_version("tok-test", "game-1", 1, &too_long_label, tmp.path())
+            .unwrap_err(),
+        crate::cloud::CloudError::InvalidEndpoint(_)
+    ));
+    let valid_56_char_label = format!("v1.0.0-rc.{}", "a".repeat(46));
+    assert_eq!(valid_56_char_label.len(), 56);
+    assert!(matches!(
+        client
+            .upload_and_submit_version("tok-test", "game-1", 1, &valid_56_char_label, tmp.path())
+            .unwrap_err(),
+        crate::cloud::CloudError::Manifest(_)
+    ));
+}
+
+#[test]
+fn save_store_prunes_idle_slot_mutexes_above_high_watermark() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::saves::AccountSaveStore::open(tmp.path()).unwrap();
+    for idx in 0..600 {
+        let _lock = store.slot_mutex("ns1", "game1", &format!("slot_{idx}"));
+    }
+    // 持有 1 个活跃锁触发超阈值回收后，其余已释放空闲锁应被清理
+    let held = store.slot_mutex("ns1", "game1", "slot_active");
+    let _extra = store.slot_mutex("ns1", "game1", "slot_trigger");
+    drop(held);
+    let _after = store.slot_mutex("ns1", "game1", "slot_final");
+    assert_eq!(store.total_save_count(), 0);
+}

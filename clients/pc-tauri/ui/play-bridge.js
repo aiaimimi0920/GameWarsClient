@@ -277,6 +277,11 @@ export function createDesktopPlayBridge({
       handshakePort.start();
     }
 
+    const saveTask = invoke("gamewars_load_session_slot", {
+      sessionId: captured.sessionId,
+      slot: "progress",
+    }).catch(() => null);
+
     let preset = null;
     if (captured.mode === "slice" && captured.presetPath) {
       captured.presetTimer = setTimeout(() => captured.presetAbort.abort(), 3000);
@@ -297,6 +302,7 @@ export function createDesktopPlayBridge({
         clearTimeout(captured.presetTimer);
       }
     }
+    const savedProgress = await saveTask;
     if (activePlaySession !== captured || captured.closed || captured.port !== handshakePort) {
       return;
     }
@@ -314,7 +320,7 @@ export function createDesktopPlayBridge({
         loadoutTags: captured.mode === "full" ? [] : captured.loadoutTags,
         presetPath: captured.presetPath,
         preset,
-        initialSave: null,
+        initialSave: savedProgress?.data ?? null,
       },
     });
     captured.initialized = true;

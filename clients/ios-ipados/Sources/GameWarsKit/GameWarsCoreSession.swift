@@ -150,6 +150,26 @@ public final class GameWarsCoreSession: @unchecked Sendable {
         return String(cString: ptr)
     }
 
+    public func deleteSessionSlotRaw(sessionId: String, slot: String) -> String {
+        let rawPtr = sessionId.withCString { sid in
+            slot.withCString { sl in
+                gamewars_engine_delete_session_slot_json(handle, sid, sl)
+            }
+        }
+        guard let ptr = rawPtr else { return "{\"ok\":false}" }
+        defer { gamewars_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    public func listSessionSavesRaw(sessionId: String) -> String {
+        let rawPtr = sessionId.withCString { sid in
+            gamewars_engine_list_session_saves_json(handle, sid)
+        }
+        guard let ptr = rawPtr else { return "{\"ok\":false}" }
+        defer { gamewars_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
     /// 零中间文件直通读取本地 4 GiB 内容寻址块仓或按需流式回源（支持 HEAD 与 HTTP 206 / 416 Range）。
     public func resolveVfs(
         publicationId: String,
