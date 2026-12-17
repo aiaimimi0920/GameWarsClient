@@ -4,7 +4,7 @@
 //! - `P2NextCardClipPrefetch`：下一款游戏的短片预取（进入开玩态后立即冻结）。
 
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,7 +30,7 @@ pub struct ZeroStutterScheduler {
     max_inflight: usize,
     inflight_p0: usize,
     inflight_background: usize,
-    queued_keys: BTreeSet<String>,
+    queued_keys: HashSet<String>,
     p0_queue: VecDeque<IoJob>,
     p1_queue: VecDeque<IoJob>,
     p2_queue: VecDeque<IoJob>,
@@ -44,7 +44,7 @@ impl ZeroStutterScheduler {
             max_inflight: max_inflight.max(1),
             inflight_p0: 0,
             inflight_background: 0,
-            queued_keys: BTreeSet::new(),
+            queued_keys: HashSet::new(),
             p0_queue: VecDeque::new(),
             p1_queue: VecDeque::new(),
             p2_queue: VecDeque::new(),
@@ -62,11 +62,17 @@ impl ZeroStutterScheduler {
     /// 切换卡片或游戏时递增后台代际并清空过期预热队列，防止快速连刷堆积无效预热任务。
     pub fn bump_background_generation(&mut self) -> u64 {
         self.background_generation += 1;
-        for j in self.p1_queue.drain(..) {
-            self.queued_keys.remove(&j.key);
-        }
-        for j in self.p2_queue.drain(..) {
-            self.queued_keys.remove(&j.key);
+        if self.p0_queue.is_empty() {
+            self.p1_queue.clear();
+            self.p2_queue.clear();
+            self.queued_keys.clear();
+        } else {
+            for j in self.p1_queue.drain(..) {
+                self.queued_keys.remove(&j.key);
+            }
+            for j in self.p2_queue.drain(..) {
+                self.queued_keys.remove(&j.key);
+            }
         }
         self.background_generation
     }

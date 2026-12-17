@@ -37,18 +37,25 @@ fn seed_bundled_samples(engine: &GameWarsEngine, resource_dir: Option<PathBuf>) 
         }
     }
 
-    let mut errors = Vec::new();
     for samples_root in candidates {
         let sky = samples_root.join("sky-blade-bastion");
         let neon = samples_root.join("neon-drift-circuit");
         if sky.join("gamewars.game.json").is_file() {
-            if let Err(e) = engine.import_local_sample_dir(&sky) {
+            let has_neon = neon.join("gamewars.game.json").is_file();
+            let (sky_res, neon_res) = std::thread::scope(|s| {
+                let sky_handle = s.spawn(|| engine.import_local_sample_dir(&sky));
+                let neon_opt = has_neon.then(|| s.spawn(|| engine.import_local_sample_dir(&neon)));
+                (
+                    sky_handle.join().ok(),
+                    neon_opt.and_then(|h| h.join().ok()),
+                )
+            });
+            let mut errors = Vec::new();
+            if let Some(Err(e)) = sky_res {
                 errors.push(format!("sky-blade-bastion: {e}"));
             }
-            if neon.join("gamewars.game.json").is_file() {
-                if let Err(e) = engine.import_local_sample_dir(&neon) {
-                    errors.push(format!("neon-drift-circuit: {e}"));
-                }
+            if let Some(Err(e)) = neon_res {
+                errors.push(format!("neon-drift-circuit: {e}"));
             }
             return if errors.is_empty() {
                 None

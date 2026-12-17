@@ -75,25 +75,28 @@ pub fn derive_save_namespace(api_origin: &str, principal: Option<&str>) -> Strin
 }
 
 fn verify_dir_no_symlink(path: &Path) -> Result<(), StorageError> {
-    if path.exists() {
-        let meta = fs::symlink_metadata(path).map_err(|e| StorageError::Io(e.to_string()))?;
-        if meta.file_type().is_symlink() {
-            return Err(StorageError::InvalidIdentifier(
-                "symlink_save_directory_rejected".into(),
-            ));
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
                 return Err(StorageError::InvalidIdentifier(
-                    "reparse_save_directory_rejected".into(),
+                    "symlink_save_directory_rejected".into(),
                 ));
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(StorageError::InvalidIdentifier(
+                        "reparse_save_directory_rejected".into(),
+                    ));
+                }
+            }
+            Ok(())
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StorageError::Io(e.to_string())),
     }
-    Ok(())
 }
 
 pub struct AccountSaveStore {
@@ -206,20 +209,17 @@ impl AccountSaveStore {
         Ok(dir)
     }
 
-    pub fn read_save(
-        &self,
-        namespace: &str,
-        game_id: &str,
-        slot: &str,
-    ) -> Result<Option<SaveSlotRecord>, StorageError> {
-        let ns = normalize_save_id(namespace);
-        let gid = normalize_save_id(game_id);
-        let sl = normalize_save_id(slot);
-        let path = self.slot_file_path(&ns, &gid, &sl)?;
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let raw = fs::read(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+    fn read_save_from_verified_path(
+        path: &Path,
+        ns: &str,
+        gid: &str,
+        sl: &str,
+    ) -> Result<(bool, Option<SaveSlotRecord>), StorageError> {
+        let raw = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, None)),
+            Err(e) => return Err(StorageError::Io(e.to_string())),
+        };
         let record: SaveSlotRecord =
             serde_json::from_slice(&raw).map_err(|e| StorageError::Io(e.to_string()))?;
         if normalize_save_id(&record.namespace) != ns
@@ -230,7 +230,21 @@ impl AccountSaveStore {
                 "save_record_identity_mismatch".into(),
             ));
         }
-        Ok(Some(record))
+        Ok((true, Some(record)))
+    }
+
+    pub fn read_save(
+        &self,
+        namespace: &str,
+        game_id: &str,
+        slot: &str,
+    ) -> Result<Option<SaveSlotRecord>, StorageError> {
+        let ns = normalize_save_id(namespace);
+        let gid = normalize_save_id(game_id);
+        let sl = normalize_save_id(slot);
+        let path = self.slot_file_path(&ns, &gid, &sl)?;
+        let (_, rec) = Self::read_save_from_verified_path(&path, &ns, &gid, &sl)?;
+        Ok(rec)
     }
 
     /// 写入本地存档：在已登录命名空间保持 `base_remote_revision` 不漂移，仅递增 `local_generation`；在访客模式同时递增本地 `revision`。
@@ -253,8 +267,7 @@ impl AccountSaveStore {
         if payload_bytes.is_empty() || payload_bytes.len() > 2 * 1024 * 1024 {
             return Err(StorageError::SavePayloadTooLarge(payload_bytes.len()));
         }
-        let existed = path.is_file();
-        let current = self.read_save(&ns, &gid, &sl)?;
+        let (existed, current) = Self::read_save_from_verified_path(&path, &ns, &gid, &sl)?;
         let base_remote_revision = current.as_ref().map(|r| r.revision).unwrap_or(0);
         let prev_gen = current.as_ref().map(|r| r.local_generation).unwrap_or(0);
         let next_gen = prev_gen + 1;
@@ -299,8 +312,11 @@ impl AccountSaveStore {
         game_id: &str,
         slot: &str,
     ) -> Result<Option<SaveSlotRecord>, StorageError> {
-        let path = self.slot_file_path(namespace, game_id, slot)?;
-        let Some(mut cur) = self.read_save(namespace, game_id, slot)? else {
+        let ns = normalize_save_id(namespace);
+        let gid = normalize_save_id(game_id);
+        let sl = normalize_save_id(slot);
+        let path = self.slot_file_path(&ns, &gid, &sl)?;
+        let (_, Some(mut cur)) = Self::read_save_from_verified_path(&path, &ns, &gid, &sl)? else {
             return Ok(None);
         };
         if cur.local_generation != expected_local_gen {
@@ -329,8 +345,7 @@ impl AccountSaveStore {
         let gid = normalize_save_id(&authoritative.game_id);
         let sl = normalize_save_id(&authoritative.slot);
         let path = self.slot_file_path(&ns, &gid, &sl)?;
-        let existed = path.is_file();
-        let current = self.read_save(&ns, &gid, &sl)?;
+        let (existed, current) = Self::read_save_from_verified_path(&path, &ns, &gid, &sl)?;
 
         let cas_matches = match (expected_local, current.as_ref()) {
             (ExpectedLocalSave::Missing, None) => true,
@@ -384,8 +399,7 @@ impl AccountSaveStore {
         dst: &Path,
         record: &SaveSlotRecord,
     ) -> Result<(), StorageError> {
-        let encoded =
-            serde_json::to_vec_pretty(record).map_err(|e| StorageError::Io(e.to_string()))?;
+        let encoded = serde_json::to_vec(record).map_err(|e| StorageError::Io(e.to_string()))?;
         let tmp = storage.next_unique_tmp_path("save-slot");
         fs::write(&tmp, encoded).map_err(|e| StorageError::Io(e.to_string()))?;
         if let Err(e) = fs::rename(&tmp, dst) {
@@ -440,10 +454,10 @@ impl AccountSaveStore {
         let gid = normalize_save_id(game_id);
         let sl = normalize_save_id(slot);
         let path = self.slot_file_path(&ns, &gid, &sl)?;
-        if !path.is_file() {
+        let (existed, prior) = Self::read_save_from_verified_path(&path, &ns, &gid, &sl)?;
+        if !existed {
             return Ok(None);
         }
-        let prior = self.read_save(&ns, &gid, &sl)?;
         fs::remove_file(&path).map_err(|e| StorageError::Io(e.to_string()))?;
         let _ = self
             .cached_count
