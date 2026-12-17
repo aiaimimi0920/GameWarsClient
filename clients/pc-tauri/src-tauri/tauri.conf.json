@@ -20,7 +20,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://gamewars.yamiyu.com; media-src 'self' blob: gamewars-game: http://gamewars-game.localhost http://127.0.0.1:* https://gamewars.yamiyu.com; frame-src gamewars-game: http://gamewars-game.localhost; connect-src 'self' ipc: http://ipc.localhost gamewars-game: http://gamewars-game.localhost http://127.0.0.1:* https://gamewars.yamiyu.com https://auth.aiaimimi.com; base-uri 'none'; form-action 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://gamewars.aiaimimi.com; media-src 'self' blob: gamewars-game: http://gamewars-game.localhost http://127.0.0.1:* https://gamewars.aiaimimi.com; frame-src gamewars-game: http://gamewars-game.localhost; connect-src 'self' ipc: http://ipc.localhost gamewars-game: http://gamewars-game.localhost http://127.0.0.1:* https://gamewars.aiaimimi.com https://auth.aiaimimi.com; base-uri 'none'; form-action 'none'"
     }
   },
   "bundle": {

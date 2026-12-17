@@ -461,7 +461,7 @@ class GameWarsAndroidViewModel(app: Application) : AndroidViewModel(app) {
         val raw = GameWarsCoreJni.nativePkceStartJson(
             h,
             "https://auth.aiaimimi.com",
-            "D95A55EBb9016D9A95bd20c9d19E01CEf8ae46B021C3990Ec053214D54E874e2",
+            "2E8a75FA90E6FDF52A56A62A6899F31e3311252fA57De7c05F861E7802EC2aCB",
             "gamewars://oauth/callback",
         )
         val url = runCatching {

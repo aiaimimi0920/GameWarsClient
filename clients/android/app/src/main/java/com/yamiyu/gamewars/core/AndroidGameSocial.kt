@@ -5,7 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-internal const val ASSET_LIBRARY_ORIGIN = "https://gamewars.yamiyu.com"
+internal const val ASSET_LIBRARY_ORIGIN = "https://gamewars.aiaimimi.com"
 private val publishedId = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", RegexOption.IGNORE_CASE)
 internal fun isPublishedGame(id: String) = publishedId.matches(id)
 

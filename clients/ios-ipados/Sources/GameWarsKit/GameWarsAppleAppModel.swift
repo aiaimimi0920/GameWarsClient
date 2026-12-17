@@ -33,7 +33,7 @@ public final class GameWarsAppleAppModel: NSObject, ObservableObject, ASWebAuthe
         self.core = session
         self.webRuntime = runtime
         self.status = (try? session.status()) ?? GameWarsEngineStatus(
-            apiOrigin: "https://gamewars.yamiyu.com",
+            apiOrigin: "https://gamewars.aiaimimi.com",
             platform: "ios",
             authenticatedPrincipal: nil,
             saveNamespace: "guest",

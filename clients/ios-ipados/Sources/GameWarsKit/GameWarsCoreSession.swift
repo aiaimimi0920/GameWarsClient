@@ -7,7 +7,7 @@ public final class GameWarsCoreSession: @unchecked Sendable {
     private let handle: OpaquePointer
     public static let mobileDefaultQuotaBytes: UInt64 = 4 * 1024 * 1024 * 1024
 
-    public init(apiOrigin: String = "https://gamewars.yamiyu.com") {
+    public init(apiOrigin: String = "https://gamewars.aiaimimi.com") {
         let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("GameWarsCoreStorage", isDirectory: true)
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
@@ -98,7 +98,7 @@ public final class GameWarsCoreSession: @unchecked Sendable {
 
     public func startPkce(
         issuer: String = "https://auth.aiaimimi.com",
-        clientId: String = "D95A55EBb9016D9A95bd20c9d19E01CEf8ae46B021C3990Ec053214D54E874e2",
+        clientId: String = "2E8a75FA90E6FDF52A56A62A6899F31e3311252fA57De7c05F861E7802EC2aCB",
         redirectUri: String = "gamewars://oauth/callback"
     ) throws -> GameWarsPkceChallenge {
         try issuer.withCString { issPtr in

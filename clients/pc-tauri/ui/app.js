@@ -295,7 +295,7 @@ el("btn-pkce-generate").addEventListener("click", async () => {
   try {
     const clientId =
       el("oauth-client-id-input")?.value.trim() ||
-      "D95A55EBb9016D9A95bd20c9d19E01CEf8ae46B021C3990Ec053214D54E874e2";
+      "2E8a75FA90E6FDF52A56A62A6899F31e3311252fA57De7c05F861E7802EC2aCB";
     const pkce = await invoke("gamewars_start_pkce", {
       clientId,
       redirectUri: "http://127.0.0.1:43821/oauth/callback",

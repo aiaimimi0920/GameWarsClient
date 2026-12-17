@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const DEFAULT_NACCOUNT_ISSUER: &str = "https://auth.aiaimimi.com";
-pub const DEFAULT_GAMEWARS_ORIGIN: &str = "https://gamewars.yamiyu.com";
+pub const DEFAULT_GAMEWARS_ORIGIN: &str = "https://gamewars.aiaimimi.com";
 pub const OAUTH_TRANSACTION_TTL_MS: u64 = 10 * 60 * 1000; // 10 分钟单次有效
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
