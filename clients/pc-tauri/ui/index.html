@@ -14,7 +14,7 @@
           <span class="brand-mark">T</span>
           <div>
             <strong>GameWars</strong>
-            <small>PC 旗舰端 · v0.1.0</small>
+            <small>PC 旗舰端 · v0.2.0</small>
           </div>
         </div>
         <nav class="rail-tabs">
@@ -145,8 +145,8 @@
             <article class="card">
               <h3>1 GiB 差量去重分块上传与提审（直连 GameWarsServer）</h3>
               <p class="muted">仅上传服务端缺失的 SHA-256 分块，版本小改热更无需重复传输未变更大块资产。</p>
-              <label class="field">目标 Game UUID
-                <input id="upload-game-id" placeholder="GameWarsServer 中的 gameId UUID">
+              <label class="field">目标 Game UUID（留空则按清单 slug 自动匹配或登记游戏）
+                <input id="upload-game-id" placeholder="留空自动匹配/创建，或填入既有 gameId UUID">
               </label>
               <div class="two-col">
                 <label class="field">Game Revision
@@ -182,7 +182,8 @@
                 <input id="oauth-client-id-input" value="2E8a75FA90E6FDF52A56A62A6899F31e3311252fA57De7c05F861E7802EC2aCB">
               </label>
               <div class="btn-group">
-                <button id="btn-pkce-generate" type="button">生成 NAccount S256 PKCE 登录挑战</button>
+                <button id="btn-browser-login" class="primary-cta" type="button">一键打开系统浏览器登录 NAccount</button>
+                <button id="btn-pkce-generate" type="button">手动生成 PKCE 登录挑战</button>
               </div>
               <pre id="pkce-output" class="code-box" hidden></pre>
               <label class="field">粘贴 OAuth 授权回调 URL（核验 state 并兑换令牌）

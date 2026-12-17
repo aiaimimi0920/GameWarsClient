@@ -2,8 +2,9 @@
 
 use crate::auth::{
     csprng_hex_nonce, verify_oauth_callback_url, AuthSession, PendingOAuthTransaction,
-    PkceChallenge, DEFAULT_GAMEWARS_ORIGIN, DEFAULT_NACCOUNT_ISSUER,
+    PkceChallenge, DEFAULT_GAMEWARS_ORIGIN, DEFAULT_NACCOUNT_ISSUER, DEFAULT_NATIVE_CLIENT_ID,
 };
+use crate::auth_loopback::{open_system_browser, LoopbackOAuthListener};
 use crate::cloud::{GameWarsCloudClient, CloudError};
 pub use crate::engine_io::{parse_single_http_range, VfsResponse};
 use crate::feed::{
@@ -242,6 +243,26 @@ impl GameWarsEngine {
             generation: gen,
         });
         Ok(principal)
+    }
+
+    /// 绑定本地 `127.0.0.1:43821` 单次回调端口，生成 S256 PKCE 事务并唤起系统默认浏览器完成 NAccount 登录。
+    pub fn browser_login_naccount(
+        &self,
+        issuer: Option<&str>,
+        client_id: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> Result<String, EngineError> {
+        let listener =
+            LoopbackOAuthListener::bind_default().map_err(EngineError::InvalidInput)?;
+        let cid = client_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_NATIVE_CLIENT_ID);
+        let pkce = self.start_naccount_pkce(issuer, cid, listener.redirect_uri())?;
+        open_system_browser(&pkce.authorize_url).map_err(EngineError::InvalidInput)?;
+        let callback_url = listener
+            .wait_for_callback(timeout)
+            .map_err(EngineError::InvalidInput)?;
+        self.complete_oauth_callback(&callback_url)
     }
 
     pub fn set_bearer_token(

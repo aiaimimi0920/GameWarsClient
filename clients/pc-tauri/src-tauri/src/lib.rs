@@ -116,8 +116,10 @@ pub fn run() {
             commands::gamewars_set_bearer_token,
             commands::gamewars_start_pkce,
             commands::gamewars_complete_oauth,
+            commands::gamewars_browser_login,
             commands::gamewars_verify_or_pack_dir,
             commands::gamewars_upload_creator_version,
+            commands::gamewars_auto_upload_dir,
             commands::gamewars_toggle_fullscreen,
         ])
         .run(tauri::generate_context!())

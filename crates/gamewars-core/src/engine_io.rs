@@ -689,4 +689,21 @@ impl GameWarsEngine {
         };
         Ok(client.upload_and_submit_version(&bearer, game_id, game_revision, label, source_dir)?)
     }
+
+    pub fn auto_upload_creator_dir(
+        &self,
+        label: &str,
+        source_dir: &Path,
+    ) -> Result<UploadVersionReceipt, EngineError> {
+        let (client, bearer) = {
+            let ctrl = self.control.lock();
+            let tok = ctrl
+                .session
+                .as_ref()
+                .map(|s| s.access_token.clone())
+                .ok_or(EngineError::Cloud(CloudError::IdentityRequired))?;
+            (ctrl.api_client.clone(), tok)
+        };
+        Ok(client.auto_upload_and_submit_dir(&bearer, label, source_dir)?)
+    }
 }

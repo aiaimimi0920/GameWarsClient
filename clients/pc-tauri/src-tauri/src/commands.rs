@@ -333,6 +333,27 @@ pub async fn gamewars_complete_oauth(
 }
 
 #[tauri::command]
+pub async fn gamewars_browser_login(
+    webview: Webview,
+    state: State<'_, DesktopAppState>,
+    client_id: Option<String>,
+) -> Result<EngineStatusSnapshot, String> {
+    ensure_main_shell_caller(&webview)?;
+    let engine = state.engine.clone();
+    run_blocking(move || {
+        engine
+            .browser_login_naccount(
+                None,
+                client_id.as_deref(),
+                std::time::Duration::from_secs(180),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(engine.status_snapshot())
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn gamewars_verify_or_pack_dir(
     webview: Webview,
     source_dir: String,
@@ -368,6 +389,23 @@ pub async fn gamewars_upload_creator_version(
     run_blocking(move || {
         engine
             .upload_creator_version(&game_id, game_revision, &label, &PathBuf::from(source_dir))
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn gamewars_auto_upload_dir(
+    webview: Webview,
+    state: State<'_, DesktopAppState>,
+    label: String,
+    source_dir: String,
+) -> Result<UploadVersionReceipt, String> {
+    ensure_main_shell_caller(&webview)?;
+    let engine = state.engine.clone();
+    run_blocking(move || {
+        engine
+            .auto_upload_creator_dir(&label, &PathBuf::from(source_dir))
             .map_err(|e| e.to_string())
     })
     .await

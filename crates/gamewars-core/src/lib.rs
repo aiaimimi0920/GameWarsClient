@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod auth_loopback;
 pub mod cloud;
 pub mod engine;
 pub mod engine_io;

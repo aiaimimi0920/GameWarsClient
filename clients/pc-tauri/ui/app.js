@@ -262,12 +262,17 @@ el("btn-import-sample").addEventListener("click", async () => {
 });
 el("btn-upload-version").addEventListener("click", async () => {
   try {
-    const receipt = await invoke("gamewars_upload_creator_version", {
-      gameId: el("upload-game-id").value.trim(),
-      gameRevision: Number(el("upload-game-rev").value || 1),
-      label: el("upload-ver-label").value.trim(),
-      sourceDir: el("creator-src-dir").value.trim(),
-    });
+    const explicitGameId = el("upload-game-id").value.trim();
+    const label = el("upload-ver-label").value.trim();
+    const sourceDir = el("creator-src-dir").value.trim();
+    const receipt = explicitGameId
+      ? await invoke("gamewars_upload_creator_version", {
+          gameId: explicitGameId,
+          gameRevision: Number(el("upload-game-rev").value || 1),
+          label,
+          sourceDir,
+        })
+      : await invoke("gamewars_auto_upload_dir", { label, sourceDir });
     el("upload-receipt").textContent = JSON.stringify(receipt, null, 2);
     setBanner(`版本 ${receipt.label} 已差量上传并进入爽点并排审核队列！`);
   } catch (err) {
@@ -288,6 +293,22 @@ el("btn-save-origin").addEventListener("click", () =>
       setBanner(`已切换网关地址至 ${snap.apiOrigin}（旧登录凭据已按安全域自动隔离清除）`);
     } catch (err) {
       setBanner(`网关地址校验未通过：${err}`);
+    }
+  }),
+);
+el("btn-browser-login")?.addEventListener("click", () =>
+  playBridge.enqueuePlayTransition(async () => {
+    try {
+      const clientId =
+        el("oauth-client-id-input")?.value.trim() ||
+        "2E8a75FA90E6FDF52A56A62A6899F31e3311252fA57De7c05F861E7802EC2aCB";
+      setBanner("已打开系统浏览器等待 NAccount 授权回调（127.0.0.1:43821）…");
+      const snap = await invoke("gamewars_browser_login", { clientId });
+      playBridge.unmountActivePlaySession();
+      paintStatus(snap);
+      setBanner(`NAccount 浏览器自动登录成功：${snap.authenticatedPrincipal}`);
+    } catch (err) {
+      setBanner(`浏览器登录未完成：${err}`);
     }
   }),
 );
