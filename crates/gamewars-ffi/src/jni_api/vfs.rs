@@ -36,7 +36,8 @@ fn frame<'a>(env: &JNIEnv<'a>, response: &VfsResponse) -> Option<JByteArray<'a>>
     if env.exception_check().ok()? {
         return None;
     }
-    let mut prefix = vec![0; 6];
+    let mut prefix = Vec::with_capacity(160);
+    prefix.resize(6, 0);
     serde_json::to_writer(&mut prefix, response).ok()?;
     let offset = jint::try_from(prefix.len()).ok()?;
     let size = offset.checked_add(jint::try_from(response.body.len()).ok()?)?;
@@ -69,9 +70,12 @@ pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeVfsRe
             jstr(&mut env, &range_header),
         ) {
             (None, ..) => error_response(503, 0),
-            (Some(engine), Some(id), Some(path), Some(range)) => engine
-                .vfs_resolve_request(&id, &path, Some(&range), head_only != 0)
-                .unwrap_or_else(map_error),
+            (Some(engine), Some(id), Some(path), Some(range)) => {
+                let range_opt = (!range.trim().is_empty()).then_some(range.as_str());
+                engine
+                    .vfs_resolve_request(&id, &path, range_opt, head_only != 0)
+                    .unwrap_or_else(map_error)
+            }
             _ => error_response(400, 0),
         };
         frame(&env, &response).unwrap_or_default()

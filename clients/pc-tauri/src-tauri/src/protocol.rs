@@ -52,6 +52,22 @@ fn json_error_response(
         .unwrap()
 }
 
+fn clean_etag_token(t: &str) -> &str {
+    let trimmed = t.trim();
+    trimmed.strip_prefix("W/").unwrap_or(trimmed).trim()
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let trimmed = if_none_match.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let target = clean_etag_token(etag);
+    trimmed
+        .split(',')
+        .any(|candidate| clean_etag_token(candidate) == target)
+}
+
 pub fn build_vfs_http_response(
     engine: &GameWarsEngine,
     request: http::Request<Vec<u8>>,
@@ -95,6 +111,34 @@ pub fn build_vfs_http_response(
         .get(http::header::RANGE)
         .and_then(|h| h.to_str().ok())
         .map(|s| s.to_string());
+    let inm_hdr = request
+        .headers()
+        .get(http::header::IF_NONE_MATCH)
+        .and_then(|h| h.to_str().ok())
+        .filter(|s| !s.is_empty() && s.len() <= 512)
+        .map(|s| s.to_string());
+
+    // 条件协商零拷贝快速通道：携带 If-None-Match 且无 Range 时先走元数据零磁盘读取探测，命中直接返回 304 Not Modified
+    if range_hdr.is_none() {
+        if let Some(ref inm) = inm_hdr {
+            if let Ok(meta) = engine.vfs_resolve_request(&pub_id, &rel_path, None, true) {
+                if etag_matches(inm, &meta.etag) {
+                    return http::Response::builder()
+                        .status(304)
+                        .header("ETag", &meta.etag)
+                        .header("Accept-Ranges", "bytes")
+                        .header("Cache-Control", "private, no-cache")
+                        .header(
+                            "X-GameWars-Vfs-Cache",
+                            if meta.from_disk_cache { "HIT" } else { "MANIFEST" },
+                        )
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(Vec::new())
+                        .unwrap();
+                }
+            }
+        }
+    }
 
     match engine.vfs_resolve_request(&pub_id, &rel_path, range_hdr.as_deref(), is_head) {
         Ok(res) => {
@@ -222,6 +266,27 @@ mod tests {
         assert_eq!(get_res.status(), 200);
         assert!(get_res.headers().contains_key("content-security-policy"));
         let full_len = get_res.body().len();
+        let etag = get_res
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // 携带匹配 If-None-Match 时零载荷返回 304 Not Modified
+        let inm_req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(format!(
+                "http://gamewars-game.localhost/{}/index.html",
+                item.publication_id
+            ))
+            .header("If-None-Match", &etag)
+            .body(Vec::new())
+            .unwrap();
+        let inm_res = build_vfs_http_response(&engine, inm_req);
+        assert_eq!(inm_res.status(), 304);
+        assert!(inm_res.body().is_empty());
 
         let head_req = http::Request::builder()
             .method(http::Method::HEAD)

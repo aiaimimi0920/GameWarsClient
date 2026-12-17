@@ -455,26 +455,80 @@ impl DiskStorageManager {
         blob: &HashedBlob<'_>,
         pin_for_publication: Option<&str>,
     ) -> Result<Vec<String>, StorageError> {
+        self.put_hashed_blob_inner(blob, pin_for_publication, true)
+    }
+
+    /// 批量导入本地样本分块：所有新块落盘后仅合并执行一次 `cache-index.json` 原子序列化落盘，消除 O(N^2) 索引重写放大。
+    pub fn put_blobs_from_paths_batch<'a, I>(&self, entries: I) -> Result<usize, StorageError>
+    where
+        I: IntoIterator<Item = (&'a String, &'a PathBuf)>,
+    {
+        let mut inserted = 0usize;
+        let mut batch_err: Option<StorageError> = None;
+        for (sha, path) in entries {
+            if !self.has_blob(sha) {
+                let bytes = match fs::read(path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        batch_err = Some(StorageError::Io(e.to_string()));
+                        break;
+                    }
+                };
+                let blob = HashedBlob::new(&bytes);
+                if blob.sha() != sha {
+                    batch_err = Some(StorageError::ChecksumMismatch {
+                        expected: sha.clone(),
+                        actual: blob.sha,
+                    });
+                    break;
+                }
+                if let Err(e) = self.put_hashed_blob_inner(&blob, None, false) {
+                    batch_err = Some(e);
+                    break;
+                }
+                inserted += 1;
+            }
+        }
+        if inserted > 0 {
+            if let Err(persist_err) = self.persist_index_snapshot() {
+                return Err(batch_err.unwrap_or(persist_err));
+            }
+        }
+        if let Some(err) = batch_err {
+            return Err(err);
+        }
+        Ok(inserted)
+    }
+
+    fn put_hashed_blob_inner(
+        &self,
+        blob: &HashedBlob<'_>,
+        pin_for_publication: Option<&str>,
+        persist_now: bool,
+    ) -> Result<Vec<String>, StorageError> {
         let bytes = blob.bytes;
         let expected_sha256 = blob.sha();
         if bytes.is_empty() {
             return Err(StorageError::InvalidIdentifier(expected_sha256.to_string()));
         }
         if self.has_blob(expected_sha256) {
+            let mut idx = self.index.lock();
+            if idx
+                .blobs
+                .get(expected_sha256)
+                .is_some_and(|m| m.last_touch < idx.clock)
             {
-                let mut idx = self.index.lock();
                 idx.clock += 1;
                 let clk = idx.clock;
                 if let Some(meta) = idx.blobs.get_mut(expected_sha256) {
                     meta.last_touch = clk;
                 }
-                if let Some(pub_id) = pin_for_publication {
-                    if idx.active_pin_publication.as_deref() == Some(pub_id) {
-                        idx.pinned_blobs.insert(expected_sha256.to_string());
-                    }
+            }
+            if let Some(pub_id) = pin_for_publication {
+                if idx.active_pin_publication.as_deref() == Some(pub_id) {
+                    idx.pinned_blobs.insert(expected_sha256.to_string());
                 }
             }
-            self.persist_index_snapshot()?;
             return Ok(Vec::new());
         }
 
@@ -521,7 +575,9 @@ impl DiskStorageManager {
                 }
             }
         }
-        self.persist_index_snapshot()?;
+        if persist_now {
+            self.persist_index_snapshot()?;
+        }
         Ok(evicted)
     }
 
@@ -579,8 +635,10 @@ impl DiskStorageManager {
         let buf = if head_only {
             Vec::new()
         } else {
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|e| StorageError::Io(e.to_string()))?;
+            if offset > 0 {
+                file.seek(SeekFrom::Start(offset))
+                    .map_err(|e| StorageError::Io(e.to_string()))?;
+            }
             let mut data = Vec::with_capacity(expected_len as usize);
             file.take(expected_len)
                 .read_to_end(&mut data)
@@ -597,10 +655,16 @@ impl DiskStorageManager {
 
         {
             let mut idx = self.index.lock();
-            idx.clock += 1;
-            let clk = idx.clock;
-            if let Some(entry) = idx.blobs.get_mut(sha256) {
-                entry.last_touch = clk;
+            if idx
+                .blobs
+                .get(sha256)
+                .is_some_and(|entry| entry.last_touch < idx.clock || idx.clock == 0)
+            {
+                idx.clock += 1;
+                let clk = idx.clock;
+                if let Some(entry) = idx.blobs.get_mut(sha256) {
+                    entry.last_touch = clk;
+                }
             }
         }
         Ok(Some((buf, total_size)))

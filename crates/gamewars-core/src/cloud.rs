@@ -147,6 +147,8 @@ impl GameWarsCloudClient {
         let clean = validate_api_origin(origin.as_ref()).map_err(CloudError::InvalidEndpoint)?;
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
+            .max_idle_connections(16)
+            .max_idle_connections_per_host(8)
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(Duration::from_secs(25))
             .timeout_write(Duration::from_secs(25))

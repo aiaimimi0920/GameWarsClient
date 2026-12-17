@@ -185,6 +185,12 @@ mod tests {
 
         let card_a = engine.import_local_sample_dir(&sample_a).unwrap();
         let _card_b = engine.import_local_sample_dir(&sample_b).unwrap();
+        let imported_blobs = engine.status_snapshot().cache.blob_count;
+        assert!(imported_blobs >= 15);
+        // 核验批量落盘后重新打开磁盘缓存仓仍完整恢复全部已去重分块索引
+        let reopened = GameWarsEngine::new(tmp.path(), 64 * 1024 * 1024, "pc", None).unwrap();
+        assert_eq!(reopened.status_snapshot().cache.blob_count, imported_blobs);
+        drop(reopened);
 
         // 核验五端统一扁平 JSON DTO 契约（顶层 kind 字符串 + 同级 sliceId / loadoutTags / presetPath）
         let feed_json = serde_json::to_value(engine.status_snapshot().feed).unwrap();

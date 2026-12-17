@@ -18,7 +18,6 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -327,12 +326,7 @@ impl GameWarsEngine {
         let game_id = format!("game-{}", bundle.manifest.slug);
         let ver_id = format!("ver-{}-1", bundle.manifest.slug);
 
-        for (sha, path) in &blob_paths {
-            if !self.storage.has_blob(sha) {
-                let bytes = fs::read(path).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-                self.storage.put_blob_verified(sha, &bytes, None)?;
-            }
-        }
+        self.storage.put_blobs_from_paths_batch(&blob_paths)?;
 
         let mut file_map = BTreeMap::new();
         for f in &bundle.files {

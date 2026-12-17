@@ -1,6 +1,6 @@
 # GameWarsClient：五端「即刷即玩」分片式游戏平台客户端与引擎仓库
 
-`GameWarsClient`（`v0.3.0`）是面向 **① iOS（iPhone）、② Android 手机、③ iPad（iPadOS）、④ Android 平板 / 折叠屏、⑤ PC 桌面旗舰端（Windows / macOS）** 的零中间层损耗分片秒玩客户端、跨端核心引擎与创作者工具链仓库，与云端服务 `GameWarsServer`（`https://gamewars.aiaimimi.com`）及统一认证中心 `NAccount`（`https://auth.aiaimimi.com`）协同工作。
+`GameWarsClient`（`v0.4.0`）是面向 **① iOS（iPhone）、② Android 手机、③ iPad（iPadOS）、④ Android 平板 / 折叠屏、⑤ PC 桌面旗舰端（Windows / macOS）** 的零中间层损耗分片秒玩客户端、跨端核心引擎与创作者工具链仓库，与云端服务 `GameWarsServer`（`https://gamewars.aiaimimi.com`）及统一认证中心 `NAccount`（`https://auth.aiaimimi.com`）协同工作。
 
 ## 工程模块总览
 
