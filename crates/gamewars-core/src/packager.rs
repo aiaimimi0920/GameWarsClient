@@ -1,15 +1,18 @@
 //! 本地分片游戏目录无跟随快照扫描、读取前限额门禁、爽点预设 JSON 验证与内容寻址打包器。
 
 use crate::manifest::{
-    inspect_mp4_duration_ms, is_safe_relative_path, validate_game_bundle, FileEntry, GameManifest,
-    ManifestError, PackedGameBundle, SliceSummary, MAX_CLIP_DURATION_MS, MAX_DIRECTORY_DEPTH,
-    MAX_FILE_COUNT, MAX_GAME_TOTAL_BYTES, MAX_SINGLE_FILE_BYTES, MIN_CLIP_DURATION_MS,
+    inspect_mp4_reader_duration_ms, is_safe_relative_path, validate_game_bundle, FileEntry,
+    GameManifest, ManifestError, PackedGameBundle, SliceSummary, MAX_CLIP_DURATION_MS,
+    MAX_DIRECTORY_DEPTH, MAX_FILE_COUNT, MAX_GAME_TOTAL_BYTES, MAX_SINGLE_FILE_BYTES,
+    MIN_CLIP_DURATION_MS,
 };
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // 校验已有目标块使用固定缓冲，避免与当前源文件同时持有两份 32 MiB 载荷。
 fn stream_matches(reader: impl Read, size: u64, sha: &str) -> std::io::Result<bool> {
@@ -98,6 +101,7 @@ fn collect_relative_files(
     root: &Path,
     prefix: &str,
     depth: usize,
+    running_meta_bytes: &mut u64,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), ManifestError> {
     if depth > MAX_DIRECTORY_DEPTH {
@@ -130,13 +134,27 @@ fn collect_relative_files(
         if rel == "gamewars.game.json" {
             continue;
         }
+        if !is_safe_relative_path(&rel) {
+            return Err(ManifestError::InvalidPath(rel));
+        }
         let abs = entry.path();
         let meta = ensure_not_symlink_or_reparse(&abs, &rel)?;
         if meta.is_dir() {
-            collect_relative_files(root, &rel, depth + 1, out)?;
+            collect_relative_files(root, &rel, depth + 1, running_meta_bytes, out)?;
         } else if meta.is_file() {
             if out.len() >= MAX_FILE_COUNT {
                 return Err(ManifestError::TooManyFiles(out.len() + 1));
+            }
+            let sz = meta.len();
+            if sz == 0 || sz > MAX_SINGLE_FILE_BYTES {
+                return Err(ManifestError::FileTooLarge {
+                    path: rel,
+                    size: sz,
+                });
+            }
+            *running_meta_bytes = running_meta_bytes.saturating_add(sz);
+            if *running_meta_bytes > MAX_GAME_TOTAL_BYTES {
+                return Err(ManifestError::TotalSizeExceeded(*running_meta_bytes));
             }
             out.push((rel, abs));
         }
@@ -144,7 +162,128 @@ fn collect_relative_files(
     Ok(())
 }
 
-/// 纯 Rust 本地分片游戏目录无跟随快照扫描、读取前限额门禁、MP4 视频轨探针与内容寻址打包。
+/// 64 KiB 固定缓冲流式哈希 + 稀疏 MP4 探针 + 可选原子块导出（单线程峰值堆内存 O(1)，无需整文件载入内存）。
+fn stream_hash_and_probe_file(
+    rel: &str,
+    abs: &Path,
+    out_dir: Option<&Path>,
+    worker_id: usize,
+    item_idx: usize,
+) -> Result<FileEntry, ManifestError> {
+    let meta = ensure_not_symlink_or_reparse(abs, rel)?;
+    if !meta.is_file() {
+        return Err(ManifestError::InvalidPath(rel.to_string()));
+    }
+    if meta.len() == 0 || meta.len() > MAX_SINGLE_FILE_BYTES {
+        return Err(ManifestError::FileTooLarge {
+            path: rel.to_string(),
+            size: meta.len(),
+        });
+    }
+
+    let mut file = File::open(abs).map_err(|e| ManifestError::IoMessage(e.to_string()))?;
+    let mut maybe_tmp: Option<(PathBuf, File)> = match out_dir {
+        Some(target) => {
+            let tmp_path = target.join("blobs").join(format!(
+                "pack.{}.{}.{}.tmp",
+                std::process::id(),
+                worker_id,
+                item_idx
+            ));
+            let tmp_file =
+                File::create(&tmp_path).map_err(|e| ManifestError::IoMessage(e.to_string()))?;
+            Some((tmp_path, tmp_file))
+        }
+        None => None,
+    };
+
+    let cleanup_tmp = |tmp: &mut Option<(PathBuf, File)>| {
+        if let Some((path, f)) = tmp.take() {
+            drop(f);
+            let _ = fs::remove_file(path);
+        }
+    };
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut digest = Sha256::new();
+    let mut actual_size = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                cleanup_tmp(&mut maybe_tmp);
+                return Err(ManifestError::IoMessage(e.to_string()));
+            }
+        };
+        actual_size = actual_size.saturating_add(n as u64);
+        if actual_size > MAX_SINGLE_FILE_BYTES {
+            cleanup_tmp(&mut maybe_tmp);
+            return Err(ManifestError::FileTooLarge {
+                path: rel.to_string(),
+                size: actual_size,
+            });
+        }
+        digest.update(&buf[..n]);
+        if let Some((_, ref mut tmp_file)) = maybe_tmp {
+            if let Err(e) = tmp_file.write_all(&buf[..n]) {
+                cleanup_tmp(&mut maybe_tmp);
+                return Err(ManifestError::IoMessage(e.to_string()));
+            }
+        }
+    }
+
+    if actual_size == 0 {
+        cleanup_tmp(&mut maybe_tmp);
+        return Err(ManifestError::FileTooLarge {
+            path: rel.to_string(),
+            size: 0,
+        });
+    }
+
+    let sha256 = hex::encode(digest.finalize());
+    let duration_ms = if rel.to_ascii_lowercase().ends_with(".mp4") {
+        let ms = match inspect_mp4_reader_duration_ms(&mut file, actual_size) {
+            Ok(ms) => ms,
+            Err(err) => {
+                cleanup_tmp(&mut maybe_tmp);
+                return Err(err);
+            }
+        };
+        if !(MIN_CLIP_DURATION_MS..=MAX_CLIP_DURATION_MS).contains(&ms) {
+            cleanup_tmp(&mut maybe_tmp);
+            return Err(ManifestError::ClipDurationOutOfRange {
+                path: rel.to_string(),
+                duration_ms: ms,
+            });
+        }
+        Some(ms)
+    } else {
+        None
+    };
+
+    if let Some((tmp_path, tmp_file)) = maybe_tmp.take() {
+        drop(tmp_file);
+        let dst = out_dir.unwrap().join("blobs").join(&sha256);
+        if existing_blob_matches(&dst, actual_size, &sha256) {
+            let _ = fs::remove_file(&tmp_path);
+        } else if let Err(e) = fs::rename(&tmp_path, &dst) {
+            let _ = fs::remove_file(&tmp_path);
+            if !existing_blob_matches(&dst, actual_size, &sha256) {
+                return Err(ManifestError::IoMessage(e.to_string()));
+            }
+        }
+    }
+
+    Ok(FileEntry {
+        path: rel.to_string(),
+        sha256,
+        size: actual_size,
+        duration_ms,
+    })
+}
+
+/// 纯 Rust 本地分片游戏目录无跟随快照扫描、多核 64 KiB 流式哈希、稀疏 MP4 视频轨探针与内容寻址打包。
 pub fn pack_game_directory(
     source_dir: &Path,
     out_dir: Option<&Path>,
@@ -159,63 +298,84 @@ pub fn pack_game_directory(
         .map_err(|e| ManifestError::IoMessage(format!("解析 gamewars.game.json 失败: {e}")))?;
 
     let mut discovered = Vec::new();
-    collect_relative_files(source_dir, "", 0, &mut discovered)?;
-
-    let mut files = Vec::with_capacity(discovered.len());
-    let mut blob_sources: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
-    let mut path_by_rel: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut mp4_durations = BTreeMap::new();
-    let mut running_total = 0u64;
+    let mut running_meta_bytes = 0u64;
+    collect_relative_files(source_dir, "", 0, &mut running_meta_bytes, &mut discovered)?;
 
     if let Some(target) = out_dir {
         fs::create_dir_all(target.join("blobs"))
             .map_err(|e| ManifestError::IoMessage(e.to_string()))?;
     }
 
-    // 逐文件有界读取（峰值仅持有当前单文件 <= 32 MiB，1 GiB 整包绝不将全部块同时驻留内存）
-    for (rel, abs) in discovered {
-        if !is_safe_relative_path(&rel) {
-            return Err(ManifestError::InvalidPath(rel));
+    let total_items = discovered.len();
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4)
+        .min(total_items.max(1));
+
+    let slots: Mutex<Vec<Option<FileEntry>>> = Mutex::new(vec![None; total_items]);
+    let first_err: Mutex<Option<ManifestError>> = Mutex::new(None);
+    let aborted = AtomicBool::new(false);
+    let cursor = AtomicUsize::new(0);
+
+    std::thread::scope(|s| {
+        for worker_id in 0..worker_count {
+            let discovered_ref = &discovered;
+            let slots_ref = &slots;
+            let err_ref = &first_err;
+            let aborted_ref = &aborted;
+            let cursor_ref = &cursor;
+            s.spawn(move || {
+                while !aborted_ref.load(Ordering::Relaxed) {
+                    let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= discovered_ref.len() {
+                        break;
+                    }
+                    let (ref rel, ref abs) = discovered_ref[idx];
+                    match stream_hash_and_probe_file(rel, abs, out_dir, worker_id, idx) {
+                        Ok(entry) => {
+                            slots_ref.lock()[idx] = Some(entry);
+                        }
+                        Err(err) => {
+                            aborted_ref.store(true, Ordering::Relaxed);
+                            let mut guard = err_ref.lock();
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
         }
-        let bytes = read_bounded_file(&abs, &rel, MAX_SINGLE_FILE_BYTES)?;
-        let size = bytes.len() as u64;
-        running_total = running_total.saturating_add(size);
+    });
+
+    if let Some(err) = first_err.into_inner() {
+        return Err(err);
+    }
+
+    let resolved = slots.into_inner();
+    let mut files = Vec::with_capacity(total_items);
+    let mut blob_sources: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+    let mut path_by_rel: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut mp4_durations = BTreeMap::new();
+    let mut running_total = 0u64;
+
+    for (idx, (rel, abs)) in discovered.into_iter().enumerate() {
+        let entry = resolved[idx]
+            .clone()
+            .ok_or_else(|| ManifestError::IoMessage(format!("missing packed slot for {rel}")))?;
+        running_total = running_total.saturating_add(entry.size);
         if running_total > MAX_GAME_TOTAL_BYTES {
             return Err(ManifestError::TotalSizeExceeded(running_total));
         }
-        let sha256 = hex::encode(Sha256::digest(&bytes));
-        let duration_ms = if rel.to_ascii_lowercase().ends_with(".mp4") {
-            let ms = inspect_mp4_duration_ms(&bytes)?;
-            if !(MIN_CLIP_DURATION_MS..=MAX_CLIP_DURATION_MS).contains(&ms) {
-                return Err(ManifestError::ClipDurationOutOfRange {
-                    path: rel.clone(),
-                    duration_ms: ms,
-                });
-            }
+        if let Some(ms) = entry.duration_ms {
             mp4_durations.insert(rel.clone(), ms);
-            Some(ms)
-        } else {
-            None
-        };
-        if let Some(target) = out_dir.filter(|_| !blob_sources.contains_key(&sha256)) {
-            let dst = target.join("blobs").join(&sha256);
-            let valid_existing = existing_blob_matches(&dst, size, &sha256);
-            if !valid_existing {
-                let tmp = target
-                    .join("blobs")
-                    .join(format!("{sha256}.{}.tmp", std::process::id()));
-                fs::write(&tmp, &bytes).map_err(|e| ManifestError::IoMessage(e.to_string()))?;
-                fs::rename(&tmp, &dst).map_err(|e| ManifestError::IoMessage(e.to_string()))?;
-            }
         }
-        path_by_rel.insert(rel.clone(), abs.clone());
-        blob_sources.entry(sha256.clone()).or_insert((abs, size));
-        files.push(FileEntry {
-            path: rel,
-            sha256,
-            size,
-            duration_ms,
-        });
+        path_by_rel.insert(rel, abs.clone());
+        blob_sources
+            .entry(entry.sha256.clone())
+            .or_insert((abs, entry.size));
+        files.push(entry);
     }
 
     let summary = validate_game_bundle(&manifest, &files)?;

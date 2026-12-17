@@ -607,6 +607,35 @@ impl DiskStorageManager {
             return Ok(None);
         }
         let path = self.blob_path(sha256);
+        if head_only {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                self.invalidate_corrupted_blob(sha256);
+                return Ok(None);
+            };
+            if !meta.is_file() || meta.len() != total_size {
+                self.invalidate_corrupted_blob(sha256);
+                return Ok(None);
+            }
+            if let Some((start, end)) = range {
+                if start >= total_size || end < start {
+                    return Err(StorageError::RangeNotSatisfiable { total_size });
+                }
+            }
+            let mut idx = self.index.lock();
+            if idx
+                .blobs
+                .get(sha256)
+                .is_some_and(|entry| entry.last_touch < idx.clock || idx.clock == 0)
+            {
+                idx.clock += 1;
+                let clk = idx.clock;
+                if let Some(entry) = idx.blobs.get_mut(sha256) {
+                    entry.last_touch = clk;
+                }
+            }
+            return Ok(Some((Vec::new(), total_size)));
+        }
+
         let Ok(mut file) = File::open(&path) else {
             self.invalidate_corrupted_blob(sha256);
             return Ok(None);
@@ -632,9 +661,7 @@ impl DiskStorageManager {
             None => (0, total_size),
         };
 
-        let buf = if head_only {
-            Vec::new()
-        } else {
+        let buf = {
             if offset > 0 {
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|e| StorageError::Io(e.to_string()))?;

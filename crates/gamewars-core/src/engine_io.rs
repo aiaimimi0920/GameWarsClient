@@ -222,7 +222,10 @@ impl GameWarsEngine {
             }
         }
 
-        let flight_key = format!("{publication_id}:{clean_path}");
+        let flight_key = match known_entry.as_ref().map(|(s, _)| s.as_str()) {
+            Some(sha) if is_hex64(sha) => format!("{publication_id}:sha:{sha}"),
+            _ => format!("{publication_id}:path:{clean_path}"),
+        };
         let flight_lock = self.single_flight_mutex(&flight_key);
         let _flight_guard = flight_lock.lock();
 

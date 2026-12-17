@@ -461,6 +461,104 @@ fn contains_video_track_and_h264(bytes: &[u8], trak_start: usize, trak_end: usiz
     has_vide_hdlr && has_h264_entry
 }
 
+/// 稀疏流式 MP4 容器探针：仅读取顶层 box 头部跳过 `mdat` 视频载荷，且仅加载有界 `moov`（`<= 4 MiB`）解析 `mvhd` 与 H.264 视频轨，达到 O(1) 峰值内存。
+pub fn inspect_mp4_reader_duration_ms<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    total_size: u64,
+) -> Result<u32, ManifestError> {
+    if total_size < 32 {
+        return Err(ManifestError::InvalidMp4Container("file_too_small"));
+    }
+    let mut offset = 0u64;
+    let mut seen_ftyp = false;
+    let mut ftyp_bytes: Vec<u8> = Vec::new();
+    let mut top_boxes = 0usize;
+
+    while offset < total_size {
+        top_boxes += 1;
+        if top_boxes > 128 {
+            return Err(ManifestError::InvalidMp4Container("too_many_top_boxes"));
+        }
+        if total_size - offset < 8 {
+            return Err(ManifestError::InvalidMp4Container("truncated_box_header"));
+        }
+        reader
+            .seek(std::io::SeekFrom::Start(offset))
+            .map_err(|_| ManifestError::InvalidMp4Container("io_seek_failed"))?;
+        let mut hdr8 = [0u8; 8];
+        reader
+            .read_exact(&mut hdr8)
+            .map_err(|_| ManifestError::InvalidMp4Container("truncated_box_header"))?;
+        let size32 = u32::from_be_bytes([hdr8[0], hdr8[1], hdr8[2], hdr8[3]]);
+        let fourcc = [hdr8[4], hdr8[5], hdr8[6], hdr8[7]];
+
+        let (header_len, box_size): (u64, u64) = if size32 == 1 {
+            if total_size - offset < 16 {
+                return Err(ManifestError::InvalidMp4Container("truncated_largesize"));
+            }
+            let mut ext8 = [0u8; 8];
+            reader
+                .read_exact(&mut ext8)
+                .map_err(|_| ManifestError::InvalidMp4Container("truncated_largesize"))?;
+            (16, u64::from_be_bytes(ext8))
+        } else if size32 == 0 {
+            (8, total_size - offset)
+        } else {
+            (8, size32 as u64)
+        };
+
+        if box_size < header_len {
+            return Err(ManifestError::InvalidMp4Container("box_smaller_than_header"));
+        }
+        let box_end = offset
+            .checked_add(box_size)
+            .ok_or(ManifestError::InvalidMp4Container("box_offset_overflow"))?;
+        if box_end > total_size {
+            return Err(ManifestError::InvalidMp4Container("invalid_box_bounds"));
+        }
+
+        if offset == 0 {
+            if &fourcc != b"ftyp" || !(16..=4096).contains(&box_size) {
+                return Err(ManifestError::InvalidMp4Container("missing_leading_ftyp"));
+            }
+            seen_ftyp = true;
+            ftyp_bytes.resize(box_size as usize, 0);
+            ftyp_bytes[..8].copy_from_slice(&hdr8);
+            let hdr_u = header_len as usize;
+            if hdr_u == 16 {
+                ftyp_bytes[8..16].copy_from_slice(&box_size.to_be_bytes());
+            }
+            reader
+                .read_exact(&mut ftyp_bytes[hdr_u..])
+                .map_err(|_| ManifestError::InvalidMp4Container("truncated_ftyp"))?;
+        }
+        if &fourcc == b"moov" {
+            if !seen_ftyp {
+                return Err(ManifestError::InvalidMp4Container("moov_before_ftyp"));
+            }
+            if box_size > 4 * 1024 * 1024 {
+                return Err(ManifestError::InvalidMp4Container("moov_box_too_large"));
+            }
+            let moov_len = box_size as usize;
+            let hdr_u = header_len as usize;
+            let mut synthetic = Vec::with_capacity(ftyp_bytes.len() + moov_len);
+            synthetic.extend_from_slice(&ftyp_bytes);
+            let base = synthetic.len();
+            synthetic.resize(base + moov_len, 0);
+            synthetic[base..base + 8].copy_from_slice(&hdr8);
+            if hdr_u == 16 {
+                synthetic[base + 8..base + 16].copy_from_slice(&box_size.to_be_bytes());
+            }
+            reader
+                .read_exact(&mut synthetic[base + hdr_u..])
+                .map_err(|_| ManifestError::InvalidMp4Container("truncated_moov_payload"))?;
+            return inspect_mp4_duration_ms(&synthetic);
+        }
+        offset = box_end;
+    }
+    Err(ManifestError::InvalidMp4Container("missing_moov"))
+}
+
 pub fn inspect_mp4_duration_ms(bytes: &[u8]) -> Result<u32, ManifestError> {
     if bytes.len() < 32 {
         return Err(ManifestError::InvalidMp4Container("file_too_small"));
