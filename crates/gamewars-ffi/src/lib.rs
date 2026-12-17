@@ -5,11 +5,14 @@ pub mod registry;
 #[cfg(test)]
 mod tests {
     use super::c_api::{
-        gamewars_engine_enter_play_json, gamewars_engine_exit_play_session_json, gamewars_engine_free,
-        gamewars_engine_import_sample_json, gamewars_engine_load_session_slot_json, gamewars_engine_new,
+        gamewars_engine_delete_slot_json, gamewars_engine_enter_play_json,
+        gamewars_engine_exit_play_session_json, gamewars_engine_free,
+        gamewars_engine_import_sample_json, gamewars_engine_jump_to_publication,
+        gamewars_engine_load_session_slot_json, gamewars_engine_new,
         gamewars_engine_save_session_slot_json, gamewars_engine_save_slot_json,
-        gamewars_engine_set_bearer_token_json, gamewars_engine_status_json, gamewars_engine_vfs_resolve,
-        gamewars_engine_vfs_resolve_ex, gamewars_string_free, gamewars_vfs_buffer_free,
+        gamewars_engine_set_bearer_token_json, gamewars_engine_status_json,
+        gamewars_engine_vfs_resolve, gamewars_engine_vfs_resolve_ex, gamewars_string_free,
+        gamewars_vfs_buffer_free,
     };
     use std::ffi::{CStr, CString};
     use std::path::Path;
@@ -141,6 +144,24 @@ mod tests {
             assert_eq!(save_val["result"]["localGeneration"], 1);
             assert_eq!(save_val["result"]["syncState"], "pendingCloud");
             gamewars_string_free(save_ptr);
+
+            assert!(gamewars_engine_jump_to_publication(handle, pub_c.as_ptr()));
+            let guest_tok = CString::new("").unwrap();
+            let guest_ptr = gamewars_engine_set_bearer_token_json(handle, guest_tok.as_ptr(), false);
+            gamewars_string_free(guest_ptr);
+            let gsave_ptr = gamewars_engine_save_slot_json(
+                handle,
+                gid_c.as_ptr(),
+                slot_c.as_ptr(),
+                payload_c.as_ptr(),
+            );
+            gamewars_string_free(gsave_ptr);
+            let gdel_ptr = gamewars_engine_delete_slot_json(handle, gid_c.as_ptr(), slot_c.as_ptr());
+            let gdel_val: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(gdel_ptr).to_str().unwrap()).unwrap();
+            assert_eq!(gdel_val["ok"], true);
+            assert_eq!(gdel_val["result"]["deleted"], true);
+            gamewars_string_free(gdel_ptr);
 
             // 并发压测：8 条后台 VFS 线程与主线程 gamewars_engine_free 同步交叠，验证零 UAF 且关闭后平稳返回 503
             let handle_id = handle as usize;

@@ -92,3 +92,34 @@ test("R10 暂停补发给迟注册监听器，重复状态去重且保持会话�
   assert.deepEqual(states, ["pause", "resume"]);
   h.unload();
 });
+
+test("R11 listSaves 与 deleteSave 通过专属端口往返并在卸载时安全清理", async () => {
+  const h = harness();
+  const promise = h.sdk.getLaunchContext();
+  h.init();
+  await promise;
+  assert.equal(h.sdk.version, "1.4.0");
+
+  const listP = h.sdk.listSaves();
+  const listReq = h.sent.at(-1);
+  assert.equal(listReq.type, "gamewars:list-saves");
+  h.deliver("gamewars:list-saves:ack", {
+    reqId: listReq.reqId,
+    ok: true,
+    items: [{ slot: "progress", revision: 2 }],
+  });
+  assert.equal((await listP).items.length, 1);
+
+  const delP = h.sdk.deleteSave("progress");
+  const delReq = h.sent.at(-1);
+  assert.equal(delReq.type, "gamewars:delete-save");
+  assert.equal(delReq.slot, "progress");
+  h.deliver("gamewars:delete-save:ack", {
+    reqId: delReq.reqId,
+    ok: true,
+    slot: "progress",
+    deleted: true,
+  });
+  assert.equal((await delP).deleted, true);
+  h.unload();
+});

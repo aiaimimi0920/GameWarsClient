@@ -658,6 +658,75 @@ impl GameWarsEngine {
         Ok(self.saves.list_saves(&namespace, game_id)?)
     }
 
+    pub fn list_session_saves(&self, session_id: &str) -> Result<Vec<SaveSlotRecord>, EngineError> {
+        let (namespace, game_id, _, _, _) = self.verify_bound_session_ticket(session_id)?;
+        Ok(self.saves.list_saves(&namespace, &game_id)?)
+    }
+
+    pub fn delete_session_slot(&self, session_id: &str, slot: &str) -> Result<bool, EngineError> {
+        let (namespace, game_id, auth_gen, bearer_opt, client) =
+            self.verify_bound_session_ticket(session_id)?;
+        self.delete_slot_with_bound_auth(
+            Some(session_id),
+            &namespace,
+            &game_id,
+            auth_gen,
+            bearer_opt,
+            client,
+            slot,
+        )
+    }
+
+    pub fn delete_game_slot(&self, game_id: &str, slot: &str) -> Result<bool, EngineError> {
+        let (namespace, sess, client) = self.current_auth_context();
+        let auth_gen = sess
+            .as_ref()
+            .map(|(_, _, g)| *g)
+            .unwrap_or_else(|| self.control.lock().auth_generation);
+        let bearer_opt = sess.map(|(_, tok, _)| tok);
+        self.delete_slot_with_bound_auth(
+            None, &namespace, game_id, auth_gen, bearer_opt, client, slot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delete_slot_with_bound_auth(
+        &self,
+        required_session_id: Option<&str>,
+        namespace: &str,
+        game_id: &str,
+        auth_gen: u64,
+        bearer_opt: Option<String>,
+        client: crate::cloud::GameWarsCloudClient,
+        slot: &str,
+    ) -> Result<bool, EngineError> {
+        let slot_lock = self.saves.slot_mutex(namespace, game_id, slot);
+        let check_valid = || -> Result<(), EngineError> {
+            if let Some(sid) = required_session_id {
+                self.verify_bound_session_ticket(sid).map(|_| ())
+            } else if self.control.lock().auth_generation != auth_gen {
+                Err(EngineError::SessionRevoked(
+                    "AUTH_GENERATION_CHANGED".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let local_existed = {
+            let _guard = slot_lock.lock();
+            check_valid()?;
+            self.saves
+                .delete_local_save(namespace, game_id, slot)?
+                .is_some()
+        };
+        let mut remote_deleted = false;
+        if let Some(bearer) = bearer_opt {
+            remote_deleted = client.delete_remote_save(&bearer, game_id, slot, None)?;
+            check_valid()?;
+        }
+        Ok(local_existed || remote_deleted)
+    }
+
     pub fn list_conflict_backups(&self, game_id: &str) -> Result<Vec<PathBuf>, EngineError> {
         let (namespace, _, _) = self.current_auth_context();
         Ok(self.saves.list_conflict_backups(&namespace, game_id)?)

@@ -430,6 +430,29 @@ impl AccountSaveStore {
         Ok(out)
     }
 
+    pub fn delete_local_save(
+        &self,
+        namespace: &str,
+        game_id: &str,
+        slot: &str,
+    ) -> Result<Option<SaveSlotRecord>, StorageError> {
+        let ns = normalize_save_id(namespace);
+        let gid = normalize_save_id(game_id);
+        let sl = normalize_save_id(slot);
+        let path = self.slot_file_path(&ns, &gid, &sl)?;
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let prior = self.read_save(&ns, &gid, &sl)?;
+        fs::remove_file(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+        let _ = self
+            .cached_count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                Some(c.saturating_sub(1))
+            });
+        Ok(prior)
+    }
+
     pub fn list_conflict_backups(
         &self,
         namespace: &str,

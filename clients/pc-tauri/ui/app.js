@@ -48,6 +48,15 @@ function fmtBytes(bytes) {
 let statusSnap = null;
 let currentTab = "feed";
 let capsuleFolded = false;
+let activeSocialPubId = "";
+let socialState = {
+  likeCount: 0,
+  bookmarkCount: 0,
+  followerCount: 0,
+  liked: false,
+  bookmarked: false,
+  following: false,
+};
 
 function setBanner(msg) {
   el("status-banner").textContent = msg;
@@ -147,6 +156,7 @@ function paintFeed(feed) {
   }
 
   const isPlaying = feed.stage.type === "playing";
+  void syncDesktopSocial(game.publicationId);
   if (!isPlaying) {
     playBridge.unmountActivePlaySession();
     if (currentTab === "feed" && !document.hidden) {
@@ -156,6 +166,74 @@ function paintFeed(feed) {
     feedMedia.pause();
   }
 }
+
+function paintDesktopSocial(creatorName) {
+  const box = el("desktop-social-box");
+  if (!box) return;
+  if (creatorName) el("desktop-creator-line").textContent = `创作者：${creatorName}`;
+  el("btn-social-like").textContent = `♥ 喜欢 ${socialState.likeCount}`;
+  el("btn-social-bookmark").textContent = `★ 收藏 ${socialState.bookmarkCount}`;
+  el("btn-social-follow").textContent = socialState.following
+    ? `✓ 已关注 · ${socialState.followerCount}`
+    : `+ 关注 · ${socialState.followerCount}`;
+}
+
+async function syncDesktopSocial(pubId) {
+  const box = el("desktop-social-box");
+  if (!box) return;
+  if (!pubId || pubId.startsWith("local-")) {
+    activeSocialPubId = "";
+    box.hidden = true;
+    return;
+  }
+  if (activeSocialPubId === pubId && !box.hidden) return;
+  activeSocialPubId = pubId;
+  try {
+    const data = await invoke("gamewars_request_social", {
+      authGeneration: statusSnap?.authGeneration || 1,
+      command: { op: "status", publication: pubId },
+    });
+    if (activeSocialPubId !== pubId) return;
+    socialState = {
+      likeCount: data.likeCount || 0,
+      bookmarkCount: data.bookmarkCount || 0,
+      followerCount: data.followerCount || 0,
+      liked: Boolean(data.liked),
+      bookmarked: Boolean(data.bookmarked),
+      following: Boolean(data.following),
+    };
+    box.hidden = false;
+    paintDesktopSocial(data.creator?.displayName || "GameWars 创作者");
+  } catch {
+    box.hidden = true;
+  }
+}
+
+async function toggleDesktopSocial(kind, currentFlag) {
+  if (!activeSocialPubId) return;
+  if (!statusSnap?.authenticatedPrincipal) {
+    setBanner("请先在「云同步与 NAccount」标签页登录后再进行喜欢、收藏或关注。");
+    return;
+  }
+  try {
+    const updated = await invoke("gamewars_request_social", {
+      authGeneration: statusSnap.authGeneration,
+      command: { op: "set", publication: activeSocialPubId, kind, enabled: !currentFlag },
+    });
+    socialState = { ...socialState, ...updated };
+    paintDesktopSocial(updated.creator?.displayName);
+  } catch (err) {
+    setBanner(`社交互动未完成：${err}`);
+  }
+}
+
+el("btn-social-like")?.addEventListener("click", () => void toggleDesktopSocial("like", socialState.liked));
+el("btn-social-bookmark")?.addEventListener("click", () =>
+  void toggleDesktopSocial("bookmark", socialState.bookmarked),
+);
+el("btn-social-follow")?.addEventListener("click", () =>
+  void toggleDesktopSocial("follow", socialState.following),
+);
 
 el("btn-play-slice").addEventListener("click", () => void playBridge.startPlay(false));
 el("btn-play-full").addEventListener("click", () => void playBridge.startPlay(true));

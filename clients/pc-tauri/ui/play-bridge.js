@@ -186,6 +186,58 @@ export function createDesktopPlayBridge({
       } catch (err) {
         replyOverPort({ type: "gamewars:load:ack", reqId: msg.reqId, ok: false, error: String(err) });
       }
+      return;
+    }
+
+    if (msg.type === "gamewars:delete-save" && typeof msg.reqId === "string") {
+      const slot = String(msg.slot || "progress").slice(0, 64);
+      try {
+        const deleted = await invoke("gamewars_delete_session_slot", {
+          sessionId: captured.sessionId,
+          slot,
+        });
+        if (isStillCurrent()) paintStatus(await invoke("gamewars_get_status"));
+        replyOverPort({
+          type: "gamewars:delete-save:ack",
+          reqId: msg.reqId,
+          ok: true,
+          slot,
+          deleted: Boolean(deleted),
+        });
+      } catch (err) {
+        replyOverPort({
+          type: "gamewars:delete-save:ack",
+          reqId: msg.reqId,
+          ok: false,
+          error: String(err),
+        });
+      }
+      return;
+    }
+
+    if (msg.type === "gamewars:list-saves" && typeof msg.reqId === "string") {
+      try {
+        const list = await invoke("gamewars_list_session_saves", {
+          sessionId: captured.sessionId,
+        });
+        replyOverPort({
+          type: "gamewars:list-saves:ack",
+          reqId: msg.reqId,
+          ok: true,
+          items: (list || []).map((r) => ({
+            slot: r.slot,
+            revision: r.revision,
+            updatedAt: r.updatedAtMs,
+          })),
+        });
+      } catch (err) {
+        replyOverPort({
+          type: "gamewars:list-saves:ack",
+          reqId: msg.reqId,
+          ok: false,
+          error: String(err),
+        });
+      }
     }
   }
 

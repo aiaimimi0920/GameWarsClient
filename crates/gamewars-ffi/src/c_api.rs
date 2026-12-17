@@ -448,6 +448,84 @@ pub unsafe extern "C" fn gamewars_engine_load_session_slot_json(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn gamewars_engine_delete_slot_json(
+    handle: *const GameWarsEngineHandle,
+    game_id: *const c_char,
+    slot: *const c_char,
+) -> *mut c_char {
+    guard_ffi(ptr::null_mut(), || {
+        let Some(engine) = get_engine(handle_to_id(handle)) else {
+            return json_err("INVALID_OR_CLOSED_HANDLE");
+        };
+        let (Some(gid), Some(sl)) = (opt_cstr(game_id), opt_cstr(slot)) else {
+            return json_err("INVALID_ARGUMENTS");
+        };
+        match engine.delete_game_slot(gid, sl) {
+            Ok(deleted) => json_ok(&serde_json::json!({ "deleted": deleted })),
+            Err(e) => json_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gamewars_engine_delete_session_slot_json(
+    handle: *const GameWarsEngineHandle,
+    session_id: *const c_char,
+    slot: *const c_char,
+) -> *mut c_char {
+    guard_ffi(ptr::null_mut(), || {
+        let Some(engine) = get_engine(handle_to_id(handle)) else {
+            return json_err("INVALID_OR_CLOSED_HANDLE");
+        };
+        let (Some(sid), Some(sl)) = (opt_cstr(session_id), opt_cstr(slot)) else {
+            return json_err("INVALID_ARGUMENTS");
+        };
+        match engine.delete_session_slot(sid, sl) {
+            Ok(deleted) => json_ok(&serde_json::json!({ "deleted": deleted })),
+            Err(e) => json_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gamewars_engine_social_json(
+    handle: *const GameWarsEngineHandle,
+    auth_generation: u64,
+    command_json: *const c_char,
+) -> *mut c_char {
+    guard_ffi(ptr::null_mut(), || {
+        let Some(engine) = get_engine(handle_to_id(handle)) else {
+            return json_err("INVALID_OR_CLOSED_HANDLE");
+        };
+        let Some(raw) = opt_cstr(command_json).filter(|s| s.len() <= 8192) else {
+            return json_err("INVALID_SOCIAL_COMMAND");
+        };
+        let Ok(cmd) = serde_json::from_str(raw) else {
+            return json_err("INVALID_SOCIAL_COMMAND");
+        };
+        match engine.request_social(auth_generation, cmd) {
+            Ok(res) => json_ok(&res),
+            Err(e) => json_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gamewars_engine_jump_to_publication(
+    handle: *const GameWarsEngineHandle,
+    publication_id: *const c_char,
+) -> bool {
+    guard_ffi(false, || {
+        let (Some(engine), Some(pub_id)) =
+            (get_engine(handle_to_id(handle)), opt_cstr(publication_id))
+        else {
+            return false;
+        };
+        engine.jump_to_publication(pub_id)
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn gamewars_engine_clear_cache(handle: *const GameWarsEngineHandle) -> i32 {
     guard_ffi(-1, || {
         let Some(engine) = get_engine(handle_to_id(handle)) else {

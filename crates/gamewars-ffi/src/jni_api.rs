@@ -399,6 +399,52 @@ pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeLoadS
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeDeleteSlotJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    game_id: JString<'local>,
+    slot: JString<'local>,
+) -> JString<'local> {
+    guard_ffi(JString::default(), || {
+        let Some(engine) = lookup_engine(handle) else {
+            return jout_err(&mut env, "INVALID_OR_CLOSED_HANDLE");
+        };
+        let (Some(gid), Some(sl)) = (jstr(&mut env, &game_id), jstr(&mut env, &slot)) else {
+            return jout_err(&mut env, "INVALID_ARGS");
+        };
+        match engine.delete_game_slot(&gid, &sl) {
+            Ok(deleted) => jout_ok(&mut env, &serde_json::json!({ "deleted": deleted })),
+            Err(e) => jout_err(&mut env, e),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeDeleteSessionSlotJson<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    session_id: JString<'local>,
+    slot: JString<'local>,
+) -> JString<'local> {
+    guard_ffi(JString::default(), || {
+        let Some(engine) = lookup_engine(handle) else {
+            return jout_err(&mut env, "INVALID_OR_CLOSED_HANDLE");
+        };
+        let (Some(sid), Some(sl)) = (jstr(&mut env, &session_id), jstr(&mut env, &slot)) else {
+            return jout_err(&mut env, "INVALID_ARGS");
+        };
+        match engine.delete_session_slot(&sid, &sl) {
+            Ok(deleted) => jout_ok(&mut env, &serde_json::json!({ "deleted": deleted })),
+            Err(e) => jout_err(&mut env, e),
+        }
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativePkceStartJson<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,

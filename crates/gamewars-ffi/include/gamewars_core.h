@@ -100,6 +100,25 @@ char* gamewars_engine_load_session_slot_json(
     const char* session_id,
     const char* slot
 );
+char* gamewars_engine_delete_slot_json(
+    const GameWarsEngineHandle* handle,
+    const char* game_id,
+    const char* slot
+);
+char* gamewars_engine_delete_session_slot_json(
+    const GameWarsEngineHandle* handle,
+    const char* session_id,
+    const char* slot
+);
+char* gamewars_engine_social_json(
+    const GameWarsEngineHandle* handle,
+    uint64_t auth_generation,
+    const char* command_json
+);
+bool gamewars_engine_jump_to_publication(
+    const GameWarsEngineHandle* handle,
+    const char* publication_id
+);
 int32_t gamewars_engine_clear_cache(const GameWarsEngineHandle* handle);
 
 GameWarsVfsBuffer gamewars_engine_vfs_resolve(

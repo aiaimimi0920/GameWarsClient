@@ -576,8 +576,12 @@ fn creator_auto_ensure_game_differential_upload_publish_unlist_and_save_delete()
         .join("samples")
         .join("sky-blade-bastion");
     let (packed, _) = gamewars_core::manifest::pack_game_directory(&sample_dir, None).unwrap();
-    let missing_sha = packed.files[0].sha256.clone();
-    let missing_sha_srv = missing_sha.clone();
+    let missing_blobs_srv: Vec<serde_json::Value> = packed
+        .files
+        .iter()
+        .take(4)
+        .map(|f| serde_json::json!({ "sha256": f.sha256, "size": f.size }))
+        .collect();
 
     let server = thread::spawn(move || {
         while !stop_srv.load(Ordering::Acquire) {
@@ -587,6 +591,10 @@ fn creator_auto_ensure_game_differential_upload_publish_unlist_and_save_delete()
             if stop_srv.load(Ordering::Acquire) {
                 break;
             }
+            let game_created_req = game_created_srv.clone();
+            let blob_puts_req = blob_puts_srv.clone();
+            let missing_req = missing_blobs_srv.clone();
+            thread::spawn(move || {
             let mut data = Vec::new();
             let mut chunk = [0u8; 4096];
             let mut expected_total: Option<usize> = None;
@@ -624,7 +632,7 @@ fn creator_auto_ensure_game_differential_upload_publish_unlist_and_save_delete()
             let first_line = req.lines().next().unwrap_or("");
 
             let (status, body) = if first_line.starts_with("GET /v1/me/games ") {
-                if game_created_srv.load(Ordering::Acquire) {
+                if game_created_req.load(Ordering::Acquire) {
                     (
                         "200 OK",
                         serde_json::json!({
@@ -646,7 +654,7 @@ fn creator_auto_ensure_game_differential_upload_publish_unlist_and_save_delete()
                     ("200 OK", "{\"items\":[]}".to_string())
                 }
             } else if first_line.starts_with("POST /v1/games ") {
-                game_created_srv.store(true, Ordering::Release);
+                game_created_req.store(true, Ordering::Release);
                 (
                     "201 Created",
                     serde_json::json!({
@@ -668,13 +676,13 @@ fn creator_auto_ensure_game_differential_upload_publish_unlist_and_save_delete()
                     serde_json::json!({
                         "id": "ver-auto-1",
                         "revision": 1,
-                        "missingBlobs": [{ "sha256": missing_sha_srv, "size": 100 }]
+                        "missingBlobs": missing_req
                     })
                     .to_string(),
                 )
             } else if first_line.starts_with("PUT /v1/games/game-auto-1/versions/ver-auto-1/blobs/")
             {
-                blob_puts_srv.fetch_add(1, Ordering::AcqRel);
+                blob_puts_req.fetch_add(1, Ordering::AcqRel);
                 ("200 OK", "{\"stored\":true}".to_string())
             } else if first_line.starts_with("POST /v1/games/game-auto-1/versions/ver-auto-1/submit ")
             {
@@ -723,21 +731,22 @@ fn creator_auto_ensure_game_differential_upload_publish_unlist_and_save_delete()
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes());
+            });
         }
     });
 
     let client = GameWarsCloudClient::try_new(format!("http://{addr}")).unwrap();
     let token = "creator-token";
 
-    // 首次上传：远端尚无同 slug 游戏 -> 自动创建 game-auto-1，且仅上传 1 个缺失分块（其余 10 个去重跳过）
+    // 首次上传：远端尚无同 slug 游戏 -> 自动创建 game-auto-1，且 4 线程并发上传 4 个缺失分块（其余 7 个去重跳过）
     let receipt = client
-        .auto_upload_and_submit_dir(token, "v0.2.0", &sample_dir)
+        .auto_upload_and_submit_dir(token, "v0.3.0", &sample_dir)
         .unwrap();
     assert_eq!(receipt.game_id, "game-auto-1");
     assert_eq!(receipt.version_id, "ver-auto-1");
-    assert_eq!(receipt.uploaded_blob_count, 1);
-    assert_eq!(receipt.deduplicated_blob_count, packed.unique_blob_count - 1);
-    assert_eq!(blob_puts.load(Ordering::Acquire), 1);
+    assert_eq!(receipt.uploaded_blob_count, 4);
+    assert_eq!(receipt.deduplicated_blob_count, packed.unique_blob_count - 4);
+    assert_eq!(blob_puts.load(Ordering::Acquire), 4);
     assert_eq!(receipt.state, "pending_review");
 
     // 二次 ensure_game_for_source：直接复用已有同 slug 游戏（revision = 2）

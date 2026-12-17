@@ -1,11 +1,17 @@
 //! 创作者游戏登记、版本查询、1 GiB 内容寻址差量去重分块上传、版本上架与下架 API。
 
 use super::{CloudError, GameWarsCloudClient};
-use crate::manifest::{is_valid_object_id, pack_game_directory, GameManifest, Orientation};
+use crate::manifest::{
+    is_valid_object_id, pack_game_directory, GameManifest, Orientation, MAX_SINGLE_FILE_BYTES,
+};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,7 +235,7 @@ impl GameWarsCloudClient {
         self.upload_and_submit_version(bearer_token, &game.id, game.revision, label, source_dir)
     }
 
-    /// PC 创作者端：从同一验证快照按 `missingBlobs` 差量去重上传 1 GiB 分片游戏版本后自动提审。
+    /// PC 创作者端：零临时文件复制扫描目录，并按 `missingBlobs` 使用有界 4 线程并发上传与发送前 SHA-256 TOCTOU 二次校验后自动提审。
     pub fn upload_and_submit_version(
         &self,
         bearer_token: &str,
@@ -243,160 +249,182 @@ impl GameWarsCloudClient {
                 "invalid_game_id_or_label".into(),
             ));
         }
-        let temp_snap_dir = std::env::temp_dir().join(format!(
-            "gamewars-upload-snap-{}-{}",
-            std::process::id(),
-            hex::encode(Sha256::digest(format!("{game_id}:{label}").as_bytes()))
-                .get(..12)
-                .unwrap_or("0")
-        ));
-        let _ = fs::remove_dir_all(&temp_snap_dir);
-        let packed_res = pack_game_directory(source_dir, Some(&temp_snap_dir));
-        let (bundle, _) = match packed_res {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&temp_snap_dir);
-                return Err(CloudError::Manifest(e.to_string()));
+        let (bundle, blob_sources) = pack_game_directory(source_dir, None)
+            .map_err(|e| CloudError::Manifest(e.to_string()))?;
+
+        let total_unique = bundle.unique_blob_count;
+        let create_url = self.build_url(["v1", "games", game_id, "versions"])?;
+        let create_body = serde_json::json!({
+            "label": label,
+            "gameRevision": game_revision,
+            "manifest": bundle.manifest,
+            "files": bundle.files.iter().map(|f| serde_json::json!({
+                "path": f.path,
+                "sha256": f.sha256,
+                "size": f.size,
+            })).collect::<Vec<_>>(),
+        });
+        let idem_create = format!("gamewars-ver-{game_id}-{label}");
+        let create_resp = match self
+            .agent
+            .post(create_url.as_str())
+            .set("Authorization", &format!("Bearer {bearer_token}"))
+            .set("Content-Type", "application/json")
+            .set("Idempotency-Key", &idem_create)
+            .send_string(&create_body.to_string())
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) => {
+                return Err(Self::parse_api_error(
+                    code,
+                    &r.into_string().unwrap_or_default(),
+                ));
             }
+            Err(ureq::Error::Transport(t)) => return Err(CloudError::Transport(t.to_string())),
         };
+        let ver_json: serde_json::Value = serde_json::from_str(
+            &create_resp
+                .into_string()
+                .map_err(|e| CloudError::Transport(e.to_string()))?,
+        )
+        .map_err(|e| CloudError::InvalidJson(e.to_string()))?;
 
-        let result = (|| -> Result<UploadVersionReceipt, CloudError> {
-            let total_unique = bundle.unique_blob_count;
-            let create_url = self.build_url(["v1", "games", game_id, "versions"])?;
-            let create_body = serde_json::json!({
-                "label": label,
-                "gameRevision": game_revision,
-                "manifest": bundle.manifest,
-                "files": bundle.files.iter().map(|f| serde_json::json!({
-                    "path": f.path,
-                    "sha256": f.sha256,
-                    "size": f.size,
-                })).collect::<Vec<_>>(),
+        let version_id = ver_json
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| is_valid_object_id(id))
+            .ok_or_else(|| CloudError::InvalidJson("missing version id".into()))?
+            .to_string();
+        let ver_rev = ver_json
+            .get("revision")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+
+        let missing = ver_json
+            .get("missingBlobs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let uploaded_count = AtomicUsize::new(0);
+        if !missing.is_empty() {
+            let next_idx = AtomicUsize::new(0);
+            let first_err: Mutex<Option<CloudError>> = Mutex::new(None);
+            let worker_count = missing.len().clamp(1, 4);
+            let auth_hdr = format!("Bearer {bearer_token}");
+
+            thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| {
+                        loop {
+                            if first_err.lock().is_some() {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= missing.len() {
+                                break;
+                            }
+                            let res = (|| -> Result<(), CloudError> {
+                                let sha = missing[idx]
+                                    .get("sha256")
+                                    .and_then(|v| v.as_str())
+                                    .ok_or_else(|| {
+                                        CloudError::InvalidJson("missing blob sha256".into())
+                                    })?;
+                                let src_path = blob_sources.get(sha).ok_or_else(|| {
+                                    CloudError::Manifest(format!("未找到本地分块源路径: {sha}"))
+                                })?;
+                                let raw = read_verified_source_blob(src_path, sha)?;
+                                let put_url = self.build_url([
+                                    "v1",
+                                    "games",
+                                    game_id,
+                                    "versions",
+                                    &version_id,
+                                    "blobs",
+                                    sha,
+                                ])?;
+                                match self
+                                    .agent
+                                    .put(put_url.as_str())
+                                    .set("Authorization", &auth_hdr)
+                                    .set("Content-Type", "application/octet-stream")
+                                    .set("Content-Length", &raw.len().to_string())
+                                    .send_bytes(&raw)
+                                {
+                                    Ok(_) => {
+                                        uploaded_count.fetch_add(1, Ordering::AcqRel);
+                                        Ok(())
+                                    }
+                                    Err(ureq::Error::Status(code, r)) => Err(
+                                        Self::parse_api_error(
+                                            code,
+                                            &r.into_string().unwrap_or_default(),
+                                        ),
+                                    ),
+                                    Err(ureq::Error::Transport(t)) => {
+                                        Err(CloudError::Transport(t.to_string()))
+                                    }
+                                }
+                            })();
+                            if let Err(err) = res {
+                                let mut slot = first_err.lock();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
             });
-            let idem_create = format!("gamewars-ver-{game_id}-{label}");
-            let create_resp = match self
-                .agent
-                .post(create_url.as_str())
-                .set("Authorization", &format!("Bearer {bearer_token}"))
-                .set("Content-Type", "application/json")
-                .set("Idempotency-Key", &idem_create)
-                .send_string(&create_body.to_string())
-            {
-                Ok(r) => r,
-                Err(ureq::Error::Status(code, r)) => {
-                    return Err(Self::parse_api_error(
-                        code,
-                        &r.into_string().unwrap_or_default(),
-                    ));
-                }
-                Err(ureq::Error::Transport(t)) => return Err(CloudError::Transport(t.to_string())),
-            };
-            let ver_json: serde_json::Value = serde_json::from_str(
-                &create_resp
-                    .into_string()
-                    .map_err(|e| CloudError::Transport(e.to_string()))?,
-            )
-            .map_err(|e| CloudError::InvalidJson(e.to_string()))?;
 
-            let version_id = ver_json
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|id| is_valid_object_id(id))
-                .ok_or_else(|| CloudError::InvalidJson("missing version id".into()))?
-                .to_string();
-            let ver_rev = ver_json
-                .get("revision")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1);
-
-            let missing = ver_json
-                .get("missingBlobs")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let mut uploaded_count = 0usize;
-            for entry in &missing {
-                let sha = entry
-                    .get("sha256")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| CloudError::InvalidJson("missing blob sha256".into()))?;
-                let snap_blob_path = temp_snap_dir.join("blobs").join(sha);
-                let raw = fs::read(&snap_blob_path)
-                    .map_err(|e| CloudError::Manifest(format!("读取冻结分块 {sha} 失败: {e}")))?;
-                let put_url = self.build_url([
-                    "v1",
-                    "games",
-                    game_id,
-                    "versions",
-                    &version_id,
-                    "blobs",
-                    sha,
-                ])?;
-                match self
-                    .agent
-                    .put(put_url.as_str())
-                    .set("Authorization", &format!("Bearer {bearer_token}"))
-                    .set("Content-Type", "application/octet-stream")
-                    .set("Content-Length", &raw.len().to_string())
-                    .send_bytes(&raw)
-                {
-                    Ok(_) => uploaded_count += 1,
-                    Err(ureq::Error::Status(code, r)) => {
-                        return Err(Self::parse_api_error(
-                            code,
-                            &r.into_string().unwrap_or_default(),
-                        ));
-                    }
-                    Err(ureq::Error::Transport(t)) => {
-                        return Err(CloudError::Transport(t.to_string()));
-                    }
-                }
+            if let Some(err) = first_err.into_inner() {
+                return Err(err);
             }
+        }
 
-            let submit_url =
-                self.build_url(["v1", "games", game_id, "versions", &version_id, "submit"])?;
-            let idem_submit = format!("gamewars-sub-{version_id}-{ver_rev}");
-            let sub_resp = match self
-                .agent
-                .post(submit_url.as_str())
-                .set("Authorization", &format!("Bearer {bearer_token}"))
-                .set("Content-Type", "application/json")
-                .set("Idempotency-Key", &idem_submit)
-                .send_string(&serde_json::json!({ "revision": ver_rev }).to_string())
-            {
-                Ok(r) => r,
-                Err(ureq::Error::Status(code, r)) => {
-                    return Err(Self::parse_api_error(
-                        code,
-                        &r.into_string().unwrap_or_default(),
-                    ));
-                }
-                Err(ureq::Error::Transport(t)) => return Err(CloudError::Transport(t.to_string())),
-            };
-            let sub_json: serde_json::Value = serde_json::from_str(
-                &sub_resp
-                    .into_string()
-                    .map_err(|e| CloudError::Transport(e.to_string()))?,
-            )
-            .map_err(|e| CloudError::InvalidJson(e.to_string()))?;
+        let submit_url =
+            self.build_url(["v1", "games", game_id, "versions", &version_id, "submit"])?;
+        let idem_submit = format!("gamewars-sub-{version_id}-{ver_rev}");
+        let sub_resp = match self
+            .agent
+            .post(submit_url.as_str())
+            .set("Authorization", &format!("Bearer {bearer_token}"))
+            .set("Content-Type", "application/json")
+            .set("Idempotency-Key", &idem_submit)
+            .send_string(&serde_json::json!({ "revision": ver_rev }).to_string())
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) => {
+                return Err(Self::parse_api_error(
+                    code,
+                    &r.into_string().unwrap_or_default(),
+                ));
+            }
+            Err(ureq::Error::Transport(t)) => return Err(CloudError::Transport(t.to_string())),
+        };
+        let sub_json: serde_json::Value = serde_json::from_str(
+            &sub_resp
+                .into_string()
+                .map_err(|e| CloudError::Transport(e.to_string()))?,
+        )
+        .map_err(|e| CloudError::InvalidJson(e.to_string()))?;
 
-            Ok(UploadVersionReceipt {
-                game_id: game_id.to_string(),
-                version_id,
-                label: label.to_string(),
-                total_bytes: bundle.total_bytes,
-                uploaded_blob_count: uploaded_count,
-                deduplicated_blob_count: total_unique.saturating_sub(uploaded_count),
-                state: sub_json
-                    .get("state")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("pending_review")
-                    .to_string(),
-            })
-        })();
-
-        let _ = fs::remove_dir_all(&temp_snap_dir);
-        result
+        let uploaded = uploaded_count.load(Ordering::Acquire);
+        Ok(UploadVersionReceipt {
+            game_id: game_id.to_string(),
+            version_id,
+            label: label.to_string(),
+            total_bytes: bundle.total_bytes,
+            uploaded_blob_count: uploaded,
+            deduplicated_blob_count: total_unique.saturating_sub(uploaded),
+            state: sub_json
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pending_review")
+                .to_string(),
+        })
     }
 
     pub fn publish_version(
@@ -472,4 +500,36 @@ impl GameWarsCloudClient {
             .map_err(|e| CloudError::Transport(e.to_string()))?;
         serde_json::from_str(&raw).map_err(|e| CloudError::InvalidJson(e.to_string()))
     }
+}
+
+fn read_verified_source_blob(path: &Path, expected_sha: &str) -> Result<Vec<u8>, CloudError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| CloudError::Manifest(format!("读取源文件元数据失败 ({}): {e}", path.display())))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CloudError::Manifest(format!(
+            "拒绝读取非普通文件或符号链接: {}",
+            path.display()
+        )));
+    }
+    if meta.len() == 0 || meta.len() > MAX_SINGLE_FILE_BYTES {
+        return Err(CloudError::AssetSizeOutOfBounds { size: meta.len() });
+    }
+    let file = File::open(path)
+        .map_err(|e| CloudError::Manifest(format!("打开源文件失败 ({}): {e}", path.display())))?;
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_SINGLE_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| CloudError::Manifest(format!("读取源文件失败 ({}): {e}", path.display())))?;
+    if raw.is_empty() || (raw.len() as u64) > MAX_SINGLE_FILE_BYTES {
+        return Err(CloudError::AssetSizeOutOfBounds {
+            size: raw.len() as u64,
+        });
+    }
+    let actual_sha = hex::encode(Sha256::digest(&raw));
+    if actual_sha != expected_sha {
+        return Err(CloudError::Manifest(format!(
+            "上传期间源文件被并发修改（期望 SHA-256 {expected_sha}，实际 {actual_sha}）"
+        )));
+    }
+    Ok(raw)
 }

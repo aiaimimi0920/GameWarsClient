@@ -78,11 +78,17 @@
               (err) => {
                 const errMsg = String(err?.message || err || "GAMEWARS_IOS_BRIDGE_REJECTED");
                 if (obj && typeof obj.reqId === "string") {
+                  const ackMap = {
+                    "gamewars:save": "gamewars:save:ack",
+                    "gamewars:load": "gamewars:load:ack",
+                    "gamewars:delete-save": "gamewars:delete-save:ack",
+                    "gamewars:list-saves": "gamewars:list-saves:ack",
+                  };
                   handleVerifiedHostMessage(
                     {
                       protocol: PROTOCOL,
                       sessionId: boundSessionId,
-                      type: obj.type === "gamewars:save" ? "gamewars:save:ack" : "gamewars:load:ack",
+                      type: ackMap[obj.type] || "gamewars:load:ack",
                       reqId: obj.reqId,
                       ok: false,
                       error: errMsg,
@@ -254,7 +260,10 @@
     }
 
     if (
-      (data.type === "gamewars:save:ack" || data.type === "gamewars:load:ack") &&
+      (data.type === "gamewars:save:ack" ||
+        data.type === "gamewars:load:ack" ||
+        data.type === "gamewars:delete-save:ack" ||
+        data.type === "gamewars:list-saves:ack") &&
       typeof data.reqId === "string"
     ) {
       const pending = pendingRequests.get(data.reqId);
@@ -386,7 +395,7 @@
   }
 
   const GameWarsSDK = {
-    version: "1.3.0",
+    version: "1.4.0",
     getLaunchContext() {
       if (pageClosed) return Promise.reject(new Error("GAMEWARS_PAGE_UNLOADED"));
       if (resolvedContext) return Promise.resolve(resolvedContext);
@@ -488,6 +497,31 @@
           data: entry ? entry.data : null,
         };
       });
+    },
+    deleteSave(slot) {
+      const safeSlot =
+        String(slot || "progress")
+          .replace(/[^a-zA-Z0-9_-]/g, "_")
+          .slice(0, 64) || "progress";
+      return requestHost(
+        "gamewars:delete-save",
+        "gamewars:delete-save:ack",
+        { slot: safeSlot },
+        () => ({
+          ok: true,
+          slot: safeSlot,
+          deleted: memoryFallbackSaves.delete(safeSlot),
+        }),
+      );
+    },
+    listSaves() {
+      return requestHost("gamewars:list-saves", "gamewars:list-saves:ack", {}, () => ({
+        ok: true,
+        items: [...memoryFallbackSaves.entries()].map(([slot, entry]) => ({
+          slot,
+          revision: entry.revision,
+        })),
+      }));
     },
     onLifecycle(callback) {
       if (typeof callback !== "function") return () => {};

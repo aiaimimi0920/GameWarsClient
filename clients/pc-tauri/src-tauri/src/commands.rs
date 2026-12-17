@@ -10,6 +10,7 @@ use gamewars_core::cloud::UploadVersionReceipt;
 use gamewars_core::engine::{EngineStatusSnapshot, GameWarsEngine};
 use gamewars_core::feed::{FeedSnapshot, StageState};
 use gamewars_core::manifest::{pack_game_directory, PackedGameBundle};
+use gamewars_core::social::SocialRequest;
 use gamewars_core::storage::SaveSlotRecord;
 
 pub struct DesktopAppState {
@@ -246,6 +247,75 @@ pub async fn gamewars_list_saves(
     run_blocking(move || {
         engine
             .list_local_saves(&game_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn gamewars_list_session_saves(
+    webview: Webview,
+    state: State<'_, DesktopAppState>,
+    session_id: String,
+) -> Result<Vec<SaveSlotRecord>, String> {
+    ensure_main_shell_caller(&webview)?;
+    let engine = state.engine.clone();
+    run_blocking(move || {
+        engine
+            .list_session_saves(&session_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn gamewars_delete_session_slot(
+    webview: Webview,
+    state: State<'_, DesktopAppState>,
+    session_id: String,
+    slot: String,
+) -> Result<bool, String> {
+    ensure_main_shell_caller(&webview)?;
+    let engine = state.engine.clone();
+    run_blocking(move || {
+        engine
+            .delete_session_slot(&session_id, &slot)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn gamewars_delete_save_slot(
+    webview: Webview,
+    state: State<'_, DesktopAppState>,
+    game_id: String,
+    slot: String,
+) -> Result<bool, String> {
+    ensure_main_shell_caller(&webview)?;
+    let engine = state.engine.clone();
+    run_blocking(move || {
+        engine
+            .delete_game_slot(&game_id, &slot)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn gamewars_request_social(
+    webview: Webview,
+    state: State<'_, DesktopAppState>,
+    auth_generation: u64,
+    command: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    ensure_main_shell_caller(&webview)?;
+    let parsed: SocialRequest =
+        serde_json::from_value(command).map_err(|e| format!("INVALID_SOCIAL_COMMAND:{e}"))?;
+    let engine = state.engine.clone();
+    run_blocking(move || {
+        engine
+            .request_social(auth_generation, parsed)
             .map_err(|e| e.to_string())
     })
     .await
