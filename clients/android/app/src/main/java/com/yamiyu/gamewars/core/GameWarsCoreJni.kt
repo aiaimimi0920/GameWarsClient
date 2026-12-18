@@ -134,6 +134,15 @@ object GameWarsCoreJni {
         headOnly: Boolean,
     ): ByteArray?
 
+    /** 单次返回完整响应头与上限 256 KiB 的首窗正文，供流式读取消除显式 Range 的双重 JNI 往返。 */
+    @JvmStatic
+    external fun nativeVfsOpenFirstWindow(
+        handle: Long,
+        publicationId: String,
+        relPath: String,
+        rangeHeader: String,
+    ): ByteArray?
+
     /** 续读复用首窗数组；仅 HTTP 206 时前 length 字节可用。 */
     @JvmStatic
     external fun nativeVfsReadWindow(

@@ -4,7 +4,7 @@
 //! - HTML 游戏文档附带专用严格 `Content-Security-Policy`，与主壳 `tauri.localhost` 彻底隔离。
 
 use percent_encoding::percent_decode_str;
-use gamewars_core::engine::{EngineError, PublicationAccess, GameWarsEngine};
+use gamewars_core::engine::{EngineError, GameWarsEngine};
 use gamewars_core::manifest::{is_safe_relative_path, is_valid_object_id};
 
 const GAME_HTML_CSP: &str = "default-src 'none'; script-src 'self' http://gamewars-game.localhost gamewars-game:; style-src 'self' 'unsafe-inline' http://gamewars-game.localhost gamewars-game:; img-src 'self' data: blob: http://gamewars-game.localhost gamewars-game:; media-src 'self' blob: http://gamewars-game.localhost gamewars-game:; connect-src 'self' http://gamewars-game.localhost gamewars-game:; font-src 'self' data: http://gamewars-game.localhost gamewars-game:; base-uri 'none'; form-action 'none'; frame-ancestors tauri: http://tauri.localhost https://tauri.localhost";
@@ -52,22 +52,6 @@ fn json_error_response(
         .unwrap()
 }
 
-fn clean_etag_token(t: &str) -> &str {
-    let trimmed = t.trim();
-    trimmed.strip_prefix("W/").unwrap_or(trimmed).trim()
-}
-
-fn etag_matches(if_none_match: &str, etag: &str) -> bool {
-    let trimmed = if_none_match.trim();
-    if trimmed == "*" {
-        return true;
-    }
-    let target = clean_etag_token(etag);
-    trimmed
-        .split(',')
-        .any(|candidate| clean_etag_token(candidate) == target)
-}
-
 pub fn build_vfs_http_response(
     engine: &GameWarsEngine,
     request: http::Request<Vec<u8>>,
@@ -96,51 +80,30 @@ pub fn build_vfs_http_response(
         return json_error_response(400, "INVALID_GAMEWARS_GAME_URI", None, is_head);
     };
 
-    match engine.publication_access(&pub_id) {
-        PublicationAccess::Authorized => {}
-        PublicationAccess::Revoked => {
-            return json_error_response(410, "PUBLICATION_REVOKED", None, is_head);
-        }
-        PublicationAccess::Unauthorized => {
-            return json_error_response(403, "UNAUTHORIZED_PUBLICATION", None, is_head);
-        }
-    }
-
     let range_hdr = request
         .headers()
         .get(http::header::RANGE)
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
+        .and_then(|h| h.to_str().ok());
     let inm_hdr = request
         .headers()
         .get(http::header::IF_NONE_MATCH)
         .and_then(|h| h.to_str().ok())
-        .filter(|s| !s.is_empty() && s.len() <= 512)
-        .map(|s| s.to_string());
+        .filter(|s| !s.is_empty() && s.len() <= 512);
 
-    // 条件协商零拷贝快速通道：携带 If-None-Match 且无 Range 时先走元数据零磁盘读取探测，命中直接返回 304 Not Modified
-    if range_hdr.is_none() {
-        if let Some(ref inm) = inm_hdr {
-            if let Ok(meta) = engine.vfs_resolve_request(&pub_id, &rel_path, None, true) {
-                if etag_matches(inm, &meta.etag) {
-                    return http::Response::builder()
-                        .status(304)
-                        .header("ETag", &meta.etag)
-                        .header("Accept-Ranges", "bytes")
-                        .header("Cache-Control", "private, no-cache")
-                        .header(
-                            "X-GameWars-Vfs-Cache",
-                            if meta.from_disk_cache { "HIT" } else { "MANIFEST" },
-                        )
-                        .header("Access-Control-Allow-Origin", "*")
-                        .body(Vec::new())
-                        .unwrap();
-                }
-            }
-        }
-    }
-
-    match engine.vfs_resolve_request(&pub_id, &rel_path, range_hdr.as_deref(), is_head) {
+    // 单次授权 + 条件协商 + 读盘/回源：匹配 ETag 零磁盘读取返回 304，未匹配直接返回内容，消除双重锁与重复 stat。
+    match engine.vfs_resolve_authorized(&pub_id, &rel_path, range_hdr, is_head, inm_hdr) {
+        Ok(res) if res.status == 304 => http::Response::builder()
+            .status(304)
+            .header("ETag", &res.etag)
+            .header("Accept-Ranges", "bytes")
+            .header("Cache-Control", "private, no-cache")
+            .header(
+                "X-GameWars-Vfs-Cache",
+                if res.from_disk_cache { "HIT" } else { "MANIFEST" },
+            )
+            .header("Access-Control-Allow-Origin", "*")
+            .body(Vec::new())
+            .unwrap(),
         Ok(res) => {
             let advertised_len = if is_head {
                 if res.status == 206 {
@@ -193,6 +156,9 @@ pub fn build_vfs_http_response(
             Some(format!("bytes */{total_size}")),
             is_head,
         ),
+        Err(EngineError::UnauthorizedPublication(_)) => {
+            json_error_response(403, "UNAUTHORIZED_PUBLICATION", None, is_head)
+        }
         Err(EngineError::PublicationRevoked(_)) => {
             json_error_response(410, "PUBLICATION_REVOKED", None, is_head)
         }
@@ -274,7 +240,7 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // 携带匹配 If-None-Match 时零载荷返回 304 Not Modified
+        // 携带匹配 If-None-Match 时零载荷返回 304 Not Modified；过期 ETag 单次返回完整 200；未知发布返回 403
         let inm_req = http::Request::builder()
             .method(http::Method::GET)
             .uri(format!(
@@ -287,6 +253,26 @@ mod tests {
         let inm_res = build_vfs_http_response(&engine, inm_req);
         assert_eq!(inm_res.status(), 304);
         assert!(inm_res.body().is_empty());
+
+        let stale_inm_req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(format!(
+                "http://gamewars-game.localhost/{}/index.html",
+                item.publication_id
+            ))
+            .header("If-None-Match", "\"stale-etag\"")
+            .body(Vec::new())
+            .unwrap();
+        let stale_inm_res = build_vfs_http_response(&engine, stale_inm_req);
+        assert_eq!(stale_inm_res.status(), 200);
+        assert_eq!(stale_inm_res.body().len(), full_len);
+
+        let unauth_req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("http://gamewars-game.localhost/unknown-pub-id/index.html")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(build_vfs_http_response(&engine, unauth_req).status(), 403);
 
         let head_req = http::Request::builder()
             .method(http::Method::HEAD)

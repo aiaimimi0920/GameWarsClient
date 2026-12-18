@@ -12,8 +12,8 @@ mod tests {
         gamewars_engine_load_session_slot_json, gamewars_engine_new,
         gamewars_engine_save_session_slot_json, gamewars_engine_save_slot_json,
         gamewars_engine_set_bearer_token_json, gamewars_engine_status_json,
-        gamewars_engine_vfs_resolve, gamewars_engine_vfs_resolve_ex, gamewars_string_free,
-        gamewars_vfs_buffer_free,
+        gamewars_engine_vfs_resolve, gamewars_engine_vfs_resolve_conditional,
+        gamewars_engine_vfs_resolve_ex, gamewars_string_free, gamewars_vfs_buffer_free,
     };
     use std::ffi::{CStr, CString};
     use std::path::Path;
@@ -71,9 +71,37 @@ mod tests {
                 gamewars_engine_vfs_resolve(handle, pub_c.as_ptr(), path_c.as_ptr(), ptr::null());
             assert_eq!(vfs_buf.status, 200);
             assert!(vfs_buf.from_disk_cache);
+            let etag_c = CString::new(CStr::from_ptr(vfs_buf.etag).to_str().unwrap()).unwrap();
             let slice = std::slice::from_raw_parts(vfs_buf.data_ptr, vfs_buf.data_len);
             assert!(std::str::from_utf8(slice).unwrap().contains("夜港疾风"));
+            let full_len = vfs_buf.data_len;
             gamewars_vfs_buffer_free(vfs_buf);
+
+            // 验证单次条件协商：匹配 ETag 零载荷返回 304，过期 ETag 单次返回完整 200
+            let hit_304 = gamewars_engine_vfs_resolve_conditional(
+                handle,
+                pub_c.as_ptr(),
+                path_c.as_ptr(),
+                ptr::null(),
+                false,
+                etag_c.as_ptr(),
+            );
+            assert_eq!(hit_304.status, 304);
+            assert_eq!(hit_304.data_len, 0);
+            gamewars_vfs_buffer_free(hit_304);
+
+            let stale_tag = CString::new("\"stale\"").unwrap();
+            let miss_200 = gamewars_engine_vfs_resolve_conditional(
+                handle,
+                pub_c.as_ptr(),
+                path_c.as_ptr(),
+                ptr::null(),
+                false,
+                stale_tag.as_ptr(),
+            );
+            assert_eq!(miss_200.status, 200);
+            assert_eq!(miss_200.data_len, full_len);
+            gamewars_vfs_buffer_free(miss_200);
 
             // 验证越界 Range 精确返回 416 + bytes */N
             let bad_range = CString::new("bytes=99999999-").unwrap();

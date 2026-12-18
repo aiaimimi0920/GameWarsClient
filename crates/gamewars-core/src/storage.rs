@@ -1,5 +1,7 @@
 //! 磁盘持久化内容寻址 LRU 游戏块缓存仓（`<data_dir>/blobs/<aa>/<sha256>`）：
-//! - 元数据短锁（`Mutex<BlobIndexState>`）+ 锁外磁盘流式 I/O，彻底消除全局锁竞争；
+//! - 元数据短锁（`Mutex<BlobIndexState>`）+ 锁外磁盘流式 I/O，消除全局锁竞争；
+//! - 维护 `(last_touch, Arc<str>)` 有序索引与 `HashMap` O(1) 查表，将驱逐规划降至 O(K log N)；
+//! - 启动时单遍目录扫描对账，无脏变更时跳过 `cache-index.json` 写盘；
 //! - 两阶段驱逐规划、孤儿块对账清扫、唯一原子临时文件（`{sha}.{pid}.{seq}.tmp`）；
 //! - 磁盘短读/截断自动失效，活跃局代际锁定（包括游玩中新回源写入的块）。
 
@@ -7,11 +9,12 @@ use crate::manifest::is_hex64;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 
 pub const MOBILE_DEFAULT_CACHE_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
@@ -38,19 +41,64 @@ impl<'a> HashedBlob<'a> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 一次索引锁查出的已索引块句柄：避免热路径在 `blob_size` 与 `read_blob_slice` 间重复加锁。
+pub struct IndexedBlob<'a> {
+    storage: &'a DiskStorageManager,
+    sha: &'a str,
+    size: u64,
+}
+
+impl<'a> IndexedBlob<'a> {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn read(
+        &self,
+        range: Option<(u64, u64)>,
+        head_only: bool,
+    ) -> Result<Option<(Vec<u8>, u64)>, StorageError> {
+        self.storage
+            .read_indexed_blob_slice(self.sha, self.size, range, head_only)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedBlobMeta {
     size: u64,
     last_touch: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PersistedCacheIndex {
+struct LoadedCacheIndex {
     quota_bytes: u64,
     clock: u64,
-    blobs: BTreeMap<String, PersistedBlobMeta>,
+    blobs: HashMap<String, PersistedBlobMeta>,
+}
+
+struct SnapshotBlobs(Vec<(Arc<str>, PersistedBlobMeta)>);
+
+impl Serialize for SnapshotBlobs {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(k, v)| (k.as_ref(), v)))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedCacheIndexSnapshot {
+    quota_bytes: u64,
+    clock: u64,
+    blobs: SnapshotBlobs,
+}
+
+#[derive(Debug, Clone)]
+struct BlobEntry {
+    key: Arc<str>,
+    size: u64,
+    last_touch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,10 +137,68 @@ struct BlobIndexState {
     used_bytes: u64,
     reserved_bytes: u64,
     clock: u64,
-    blobs: BTreeMap<String, PersistedBlobMeta>,
-    pinned_blobs: BTreeSet<String>,
-    evicting_blobs: BTreeSet<String>,
+    blobs: HashMap<Arc<str>, BlobEntry>,
+    lru_order: BTreeSet<(u64, Arc<str>)>,
+    pinned_blobs: HashSet<Arc<str>>,
+    evicting_blobs: HashSet<Arc<str>>,
     active_pin_publication: Option<String>,
+}
+
+impl BlobIndexState {
+    fn touch_blob(&mut self, sha256: &str) {
+        let clock = self.clock;
+        let Some(entry) = self.blobs.get_mut(sha256) else {
+            return;
+        };
+        if entry.last_touch >= clock && clock > 0 {
+            return;
+        }
+        let old_touch = entry.last_touch;
+        let next_touch = clock + 1;
+        self.clock = next_touch;
+        entry.last_touch = next_touch;
+        let key = Arc::clone(&entry.key);
+        self.lru_order.remove(&(old_touch, Arc::clone(&key)));
+        self.lru_order.insert((next_touch, key));
+    }
+
+    fn insert_or_replace_blob(&mut self, sha256: &str, size: u64) {
+        self.clock += 1;
+        let clk = self.clock;
+        if let Some(existing) = self.blobs.get_mut(sha256) {
+            let old_touch = existing.last_touch;
+            let old_size = existing.size;
+            let key = Arc::clone(&existing.key);
+            existing.size = size;
+            existing.last_touch = clk;
+            self.used_bytes = self
+                .used_bytes
+                .saturating_sub(old_size)
+                .saturating_add(size);
+            self.lru_order.remove(&(old_touch, Arc::clone(&key)));
+            self.lru_order.insert((clk, key));
+            return;
+        }
+        let key: Arc<str> = Arc::from(sha256);
+        self.lru_order.insert((clk, Arc::clone(&key)));
+        self.blobs.insert(
+            Arc::clone(&key),
+            BlobEntry {
+                key,
+                size,
+                last_touch: clk,
+            },
+        );
+        self.used_bytes = self.used_bytes.saturating_add(size);
+    }
+
+    fn remove_blob(&mut self, sha256: &str) -> Option<BlobEntry> {
+        let removed = self.blobs.remove(sha256)?;
+        self.lru_order
+            .remove(&(removed.last_touch, Arc::clone(&removed.key)));
+        self.used_bytes = self.used_bytes.saturating_sub(removed.size);
+        Some(removed)
+    }
 }
 
 #[derive(Debug)]
@@ -127,50 +233,95 @@ impl DiskStorageManager {
         }
 
         let index_path = root.join("cache-index.json");
-        let loaded: Option<PersistedCacheIndex> = fs::read(&index_path)
+        let loaded: Option<LoadedCacheIndex> = fs::read(&index_path)
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok());
 
-        let quota = loaded
-            .as_ref()
-            .map(|i| i.quota_bytes)
-            .filter(|q| *q >= 65_536)
-            .unwrap_or_else(|| default_quota_bytes.max(65_536));
+        let mut dirty = loaded.is_none();
+        let quota = match loaded.as_ref().map(|i| i.quota_bytes) {
+            Some(q) if q >= 65_536 => q,
+            _ => {
+                dirty = true;
+                default_quota_bytes.max(65_536)
+            }
+        };
 
-        let mut blobs = BTreeMap::new();
-        let mut used_bytes = 0u64;
-        let mut clock = loaded.as_ref().map(|i| i.clock).unwrap_or(0);
-
+        let loaded_clock = loaded.as_ref().map(|i| i.clock).unwrap_or(0);
+        let mut clock = loaded_clock;
+        let mut pending: HashMap<String, PersistedBlobMeta> = HashMap::new();
         if let Some(idx) = loaded {
+            pending.reserve(idx.blobs.len());
             for (sha, meta) in idx.blobs {
                 if !is_hex64(&sha) || meta.size == 0 {
+                    dirty = true;
                     continue;
                 }
-                let path = Self::blob_path_in(&root, &sha);
-                if let Ok(stat) = fs::symlink_metadata(&path) {
-                    if stat.is_file() && !stat.file_type().is_symlink() && stat.len() == meta.size {
-                        used_bytes = used_bytes.saturating_add(meta.size);
-                        clock = clock.max(meta.last_touch);
-                        blobs.insert(sha, meta);
+                pending.insert(sha, meta);
+            }
+        }
+
+        let mut blobs: HashMap<Arc<str>, BlobEntry> = HashMap::with_capacity(pending.len());
+        let mut lru_order: BTreeSet<(u64, Arc<str>)> = BTreeSet::new();
+        let mut used_bytes = 0u64;
+
+        // 单遍扫描 `blobs/<aa>/<sha256>`：同时核验有效块大小/类型并回收磁盘孤儿块。
+        // DirEntry::file_type 与 DirEntry::metadata 均不追踪符号链接（Windows 复用 FindNextFileW 零额外 stat）。
+        if let Ok(buckets) = fs::read_dir(&blobs_root) {
+            for bucket in buckets.flatten() {
+                let Ok(bucket_ft) = bucket.file_type() else {
+                    continue;
+                };
+                if !bucket_ft.is_dir() || bucket_ft.is_symlink() {
+                    continue;
+                }
+                let bucket_os = bucket.file_name();
+                let bucket_str = bucket_os.to_str();
+                let Ok(files) = fs::read_dir(bucket.path()) else {
+                    continue;
+                };
+                for f in files.flatten() {
+                    let name_os = f.file_name();
+                    let expected = name_os.to_str().and_then(|name| {
+                        let b = bucket_str?;
+                        if b.len() == 2 && name.starts_with(b) {
+                            pending.remove(name).map(|meta| (name, meta))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((name, meta)) = expected {
+                        let valid = f
+                            .file_type()
+                            .ok()
+                            .filter(|ft| ft.is_file() && !ft.is_symlink())
+                            .and_then(|_| f.metadata().ok())
+                            .is_some_and(|st| st.is_file() && st.len() == meta.size);
+                        if valid {
+                            used_bytes = used_bytes.saturating_add(meta.size);
+                            clock = clock.max(meta.last_touch);
+                            let key: Arc<str> = Arc::from(name);
+                            lru_order.insert((meta.last_touch, Arc::clone(&key)));
+                            blobs.insert(
+                                Arc::clone(&key),
+                                BlobEntry {
+                                    key,
+                                    size: meta.size,
+                                    last_touch: meta.last_touch,
+                                },
+                            );
+                        } else {
+                            let _ = fs::remove_file(f.path());
+                            dirty = true;
+                        }
                     } else {
-                        let _ = fs::remove_file(&path);
+                        let _ = fs::remove_file(f.path());
                     }
                 }
             }
         }
 
-        // 清扫磁盘孤儿块：凡不在有效索引内或长度失配的残留文件立即回收，确保磁盘占用可精确对账
-        if let Ok(buckets) = fs::read_dir(&blobs_root) {
-            for bucket in buckets.flatten() {
-                if let Ok(files) = fs::read_dir(bucket.path()) {
-                    for f in files.flatten() {
-                        let name = f.file_name().to_string_lossy().to_string();
-                        if !blobs.contains_key(&name) {
-                            let _ = fs::remove_file(f.path());
-                        }
-                    }
-                }
-            }
+        if !pending.is_empty() || clock > loaded_clock {
+            dirty = true;
         }
 
         let mgr = Self {
@@ -181,8 +332,9 @@ impl DiskStorageManager {
                 reserved_bytes: 0,
                 clock,
                 blobs,
-                pinned_blobs: BTreeSet::new(),
-                evicting_blobs: BTreeSet::new(),
+                lru_order,
+                pinned_blobs: HashSet::new(),
+                evicting_blobs: HashSet::new(),
                 active_pin_publication: None,
             }),
             persist_mutex: Mutex::new(()),
@@ -190,7 +342,9 @@ impl DiskStorageManager {
             #[cfg(test)]
             payload_bytes_read: AtomicU64::new(0),
         };
-        mgr.persist_index_snapshot()?;
+        if dirty {
+            mgr.persist_index_snapshot()?;
+        }
         Ok(mgr)
     }
 
@@ -218,10 +372,20 @@ impl DiskStorageManager {
         let _writer_guard = self.persist_mutex.lock();
         let snapshot = {
             let idx = self.index.lock();
-            PersistedCacheIndex {
+            let mut blobs = Vec::with_capacity(idx.blobs.len());
+            for (k, entry) in &idx.blobs {
+                blobs.push((
+                    Arc::clone(k),
+                    PersistedBlobMeta {
+                        size: entry.size,
+                        last_touch: entry.last_touch,
+                    },
+                ));
+            }
+            PersistedCacheIndexSnapshot {
                 quota_bytes: idx.quota_bytes,
                 clock: idx.clock,
-                blobs: idx.blobs.clone(),
+                blobs: SnapshotBlobs(blobs),
             }
         };
         let bytes = serde_json::to_vec(&snapshot).map_err(|e| StorageError::Io(e.to_string()))?;
@@ -264,14 +428,14 @@ impl DiskStorageManager {
         idx.active_pin_publication = Some(publication_id);
         idx.pinned_blobs.clear();
         for hash in hashes {
-            idx.pinned_blobs.insert(hash.into());
+            idx.pinned_blobs.insert(Arc::<str>::from(hash.into()));
         }
     }
 
     pub fn pin_blob_if_active_publication(&self, publication_id: &str, sha256: &str) {
         let mut idx = self.index.lock();
         if idx.active_pin_publication.as_deref() == Some(publication_id) {
-            idx.pinned_blobs.insert(sha256.to_string());
+            idx.pinned_blobs.insert(Arc::from(sha256));
         }
     }
 
@@ -304,14 +468,23 @@ impl DiskStorageManager {
         self.index.lock().blobs.get(sha256).map(|m| m.size)
     }
 
-    /// 锁内原子预留配额并标记待驱逐冷块（绝不误删刚被切局锁定的块），锁外执行文件删除。
+    pub fn indexed_blob<'a>(&'a self, sha256: &'a str) -> Option<IndexedBlob<'a>> {
+        let size = self.blob_size(sha256)?;
+        Some(IndexedBlob {
+            storage: self,
+            sha: sha256,
+            size,
+        })
+    }
+
+    /// 锁内原子预留配额并按 `(last_touch, sha256)` 顺序标记待驱逐冷块（绝不误删刚被切局锁定的块），锁外执行文件删除。
     fn reserve_and_evict_until_fits(
         &self,
         incoming_size: u64,
     ) -> Result<Vec<String>, StorageError> {
         let mut evicted = Vec::new();
         loop {
-            let planned_victims: Vec<String> = {
+            let planned_victims: Vec<Arc<str>> = {
                 let mut idx = self.index.lock();
                 if incoming_size > idx.quota_bytes {
                     return Err(StorageError::BlobExceedsQuota {
@@ -328,23 +501,18 @@ impl DiskStorageManager {
                     return Ok(evicted);
                 }
                 let target_free = committed_plus_reserved.saturating_sub(idx.quota_bytes);
-                let mut candidates: Vec<(String, u64, u64)> = idx
-                    .blobs
-                    .iter()
-                    .filter(|(sha, _)| {
-                        !idx.pinned_blobs.contains(*sha) && !idx.evicting_blobs.contains(*sha)
-                    })
-                    .map(|(sha, meta)| (sha.clone(), meta.size, meta.last_touch))
-                    .collect();
-                candidates.sort_by_key(|(_, _, touch)| *touch);
-
                 let mut acc = 0u64;
-                let mut chosen = Vec::new();
-                for (sha, sz, _) in candidates {
-                    chosen.push(sha);
-                    acc = acc.saturating_add(sz);
-                    if acc >= target_free {
-                        break;
+                let mut chosen: Vec<Arc<str>> = Vec::new();
+                for (_, key) in &idx.lru_order {
+                    if idx.pinned_blobs.contains(key) || idx.evicting_blobs.contains(key) {
+                        continue;
+                    }
+                    if let Some(meta) = idx.blobs.get(key) {
+                        chosen.push(Arc::clone(key));
+                        acc = acc.saturating_add(meta.size);
+                        if acc >= target_free {
+                            break;
+                        }
                     }
                 }
                 if acc < target_free {
@@ -362,15 +530,15 @@ impl DiskStorageManager {
                         available: free_headroom.saturating_add(unpinned_total),
                     });
                 }
-                for sha in &chosen {
-                    idx.evicting_blobs.insert(sha.clone());
+                for key in &chosen {
+                    idx.evicting_blobs.insert(Arc::clone(key));
                 }
                 chosen
             };
 
             struct EvictionMarksCleanup<'a> {
                 storage: &'a DiskStorageManager,
-                marks: Vec<String>,
+                marks: Vec<Arc<str>>,
             }
             impl Drop for EvictionMarksCleanup<'_> {
                 fn drop(&mut self) {
@@ -406,15 +574,13 @@ impl DiskStorageManager {
                 idx.evicting_blobs.remove(&sha);
                 match remove_res {
                     Ok(()) => {
-                        if let Some(removed) = idx.blobs.remove(&sha) {
-                            idx.used_bytes = idx.used_bytes.saturating_sub(removed.size);
-                            evicted.push(sha);
+                        if idx.remove_blob(&sha).is_some() {
+                            evicted.push(sha.to_string());
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::NotFound => {
-                        if let Some(removed) = idx.blobs.remove(&sha) {
-                            idx.used_bytes = idx.used_bytes.saturating_sub(removed.size);
-                            evicted.push(sha);
+                        if idx.remove_blob(&sha).is_some() {
+                            evicted.push(sha.to_string());
                         }
                     }
                     Err(e) => return Err(StorageError::Io(e.to_string())),
@@ -475,20 +641,10 @@ impl DiskStorageManager {
         if self.has_blob(verified_sha256) {
             let _ = fs::remove_file(tmp_path);
             let mut idx = self.index.lock();
-            if idx
-                .blobs
-                .get(verified_sha256)
-                .is_some_and(|m| m.last_touch < idx.clock)
-            {
-                idx.clock += 1;
-                let clk = idx.clock;
-                if let Some(meta) = idx.blobs.get_mut(verified_sha256) {
-                    meta.last_touch = clk;
-                }
-            }
+            idx.touch_blob(verified_sha256);
             if let Some(pub_id) = pin_for_publication {
                 if idx.active_pin_publication.as_deref() == Some(pub_id) {
-                    idx.pinned_blobs.insert(verified_sha256.to_string());
+                    idx.pinned_blobs.insert(Arc::from(verified_sha256));
                 }
             }
             return Ok(Vec::new());
@@ -520,21 +676,10 @@ impl DiskStorageManager {
         {
             let mut idx = self.index.lock();
             idx.reserved_bytes = idx.reserved_bytes.saturating_sub(total_size);
-            idx.clock += 1;
-            let clk = idx.clock;
-            if let Some(prev) = idx.blobs.insert(
-                verified_sha256.to_string(),
-                PersistedBlobMeta {
-                    size: total_size,
-                    last_touch: clk,
-                },
-            ) {
-                idx.used_bytes = idx.used_bytes.saturating_sub(prev.size);
-            }
-            idx.used_bytes = idx.used_bytes.saturating_add(total_size);
+            idx.insert_or_replace_blob(verified_sha256, total_size);
             if let Some(pub_id) = pin_for_publication {
                 if idx.active_pin_publication.as_deref() == Some(pub_id) {
-                    idx.pinned_blobs.insert(verified_sha256.to_string());
+                    idx.pinned_blobs.insert(Arc::from(verified_sha256));
                 }
             }
         }
@@ -597,20 +742,10 @@ impl DiskStorageManager {
         }
         if self.has_blob(expected_sha256) {
             let mut idx = self.index.lock();
-            if idx
-                .blobs
-                .get(expected_sha256)
-                .is_some_and(|m| m.last_touch < idx.clock)
-            {
-                idx.clock += 1;
-                let clk = idx.clock;
-                if let Some(meta) = idx.blobs.get_mut(expected_sha256) {
-                    meta.last_touch = clk;
-                }
-            }
+            idx.touch_blob(expected_sha256);
             if let Some(pub_id) = pin_for_publication {
                 if idx.active_pin_publication.as_deref() == Some(pub_id) {
-                    idx.pinned_blobs.insert(expected_sha256.to_string());
+                    idx.pinned_blobs.insert(Arc::from(expected_sha256));
                 }
             }
             return Ok(Vec::new());
@@ -641,21 +776,10 @@ impl DiskStorageManager {
         {
             let mut idx = self.index.lock();
             idx.reserved_bytes = idx.reserved_bytes.saturating_sub(size);
-            idx.clock += 1;
-            let clk = idx.clock;
-            if let Some(prev) = idx.blobs.insert(
-                expected_sha256.to_string(),
-                PersistedBlobMeta {
-                    size,
-                    last_touch: clk,
-                },
-            ) {
-                idx.used_bytes = idx.used_bytes.saturating_sub(prev.size);
-            }
-            idx.used_bytes = idx.used_bytes.saturating_add(size);
+            idx.insert_or_replace_blob(expected_sha256, size);
             if let Some(pub_id) = pin_for_publication {
                 if idx.active_pin_publication.as_deref() == Some(pub_id) {
-                    idx.pinned_blobs.insert(expected_sha256.to_string());
+                    idx.pinned_blobs.insert(Arc::from(expected_sha256));
                 }
             }
         }
@@ -671,9 +795,7 @@ impl DiskStorageManager {
         }
         let _ = fs::remove_file(self.blob_path(sha256));
         let mut idx = self.index.lock();
-        if let Some(removed) = idx.blobs.remove(sha256) {
-            idx.used_bytes = idx.used_bytes.saturating_sub(removed.size);
-        }
+        idx.remove_blob(sha256);
     }
 
     /// 锁外按闭区间 `Some((start, end_inclusive))` 读取磁盘块；若磁盘发生截断/短读，立即判定损坏并失效缓存返回 `Ok(None)` 触发回源恢复。
@@ -683,9 +805,19 @@ impl DiskStorageManager {
         range: Option<(u64, u64)>,
         head_only: bool,
     ) -> Result<Option<(Vec<u8>, u64)>, StorageError> {
-        let Some(total_size) = self.blob_size(sha256) else {
+        let Some(blob) = self.indexed_blob(sha256) else {
             return Ok(None);
         };
+        blob.read(range, head_only)
+    }
+
+    fn read_indexed_blob_slice(
+        &self,
+        sha256: &str,
+        total_size: u64,
+        range: Option<(u64, u64)>,
+        head_only: bool,
+    ) -> Result<Option<(Vec<u8>, u64)>, StorageError> {
         if total_size == 0 {
             self.invalidate_corrupted_blob(sha256);
             return Ok(None);
@@ -705,18 +837,7 @@ impl DiskStorageManager {
                     return Err(StorageError::RangeNotSatisfiable { total_size });
                 }
             }
-            let mut idx = self.index.lock();
-            if idx
-                .blobs
-                .get(sha256)
-                .is_some_and(|entry| entry.last_touch < idx.clock || idx.clock == 0)
-            {
-                idx.clock += 1;
-                let clk = idx.clock;
-                if let Some(entry) = idx.blobs.get_mut(sha256) {
-                    entry.last_touch = clk;
-                }
-            }
+            self.index.lock().touch_blob(sha256);
             return Ok(Some((Vec::new(), total_size)));
         }
 
@@ -750,13 +871,17 @@ impl DiskStorageManager {
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|e| StorageError::Io(e.to_string()))?;
             }
-            let mut data = Vec::with_capacity(expected_len as usize);
-            file.take(expected_len)
-                .read_to_end(&mut data)
-                .map_err(|e| StorageError::Io(e.to_string()))?;
-            if data.len() as u64 != expected_len {
-                self.invalidate_corrupted_blob(sha256);
-                return Ok(None);
+            let len = usize::try_from(expected_len)
+                .map_err(|_| StorageError::Io("blob_slice_too_large".into()))?;
+            let mut data = vec![0u8; len];
+            match file.read_exact(&mut data) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                    drop(file);
+                    self.invalidate_corrupted_blob(sha256);
+                    return Ok(None);
+                }
+                Err(e) => return Err(StorageError::Io(e.to_string())),
             }
             #[cfg(test)]
             self.payload_bytes_read
@@ -764,26 +889,13 @@ impl DiskStorageManager {
             data
         };
 
-        {
-            let mut idx = self.index.lock();
-            if idx
-                .blobs
-                .get(sha256)
-                .is_some_and(|entry| entry.last_touch < idx.clock || idx.clock == 0)
-            {
-                idx.clock += 1;
-                let clk = idx.clock;
-                if let Some(entry) = idx.blobs.get_mut(sha256) {
-                    entry.last_touch = clk;
-                }
-            }
-        }
+        self.index.lock().touch_blob(sha256);
         Ok(Some((buf, total_size)))
     }
 
     /// 一键清理所有未锁定（非当前开玩）游戏块缓存；玩家永久存档仓物理分仓 100% 保留。
     pub fn clear_evictable_blobs(&self) -> Result<usize, StorageError> {
-        let targets: Vec<String> = {
+        let targets: Vec<Arc<str>> = {
             let idx = self.index.lock();
             idx.blobs
                 .keys()
@@ -798,7 +910,7 @@ impl DiskStorageManager {
                 if idx.pinned_blobs.contains(&sha) || idx.evicting_blobs.contains(&sha) {
                     false
                 } else {
-                    idx.evicting_blobs.insert(sha.clone());
+                    idx.evicting_blobs.insert(Arc::clone(&sha));
                     true
                 }
             };
@@ -813,12 +925,13 @@ impl DiskStorageManager {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(StorageError::Io(e.to_string())),
             }
-            if let Some(removed) = idx.blobs.remove(&sha) {
-                idx.used_bytes = idx.used_bytes.saturating_sub(removed.size);
+            if idx.remove_blob(&sha).is_some() {
                 deleted += 1;
             }
         }
-        self.persist_index_snapshot()?;
+        if deleted > 0 {
+            self.persist_index_snapshot()?;
+        }
         Ok(deleted)
     }
 

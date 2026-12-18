@@ -323,49 +323,44 @@ public final class GameWarsWebRuntime: NSObject, WKNavigationDelegate {
         taskRegistry.register(urlSchemeTask)
 
         vfsQueue.async { [weak self, core, taskRegistry] in
+            let safeInm: String?
             if !isHead, (rangeHeader ?? "").isEmpty,
                let inm = ifNoneMatch, !inm.isEmpty, inm.utf8.count <= 512 {
-                let meta = core.resolveVfs(
-                    publicationId: pubId,
-                    relativePath: relPath,
-                    rangeHeader: nil,
-                    headOnly: true
-                )
-                if meta.status == 200, Self.etagMatches(inm, etag: meta.etag) {
-                    DispatchQueue.main.async {
-                        guard self != nil, taskRegistry.claimForSingleCompletion(urlSchemeTask) else {
-                            return
-                        }
-                        let headers: [String: String] = [
-                            "ETag": meta.etag,
-                            "Accept-Ranges": "bytes",
-                            "Cache-Control": "private, no-cache",
-                            "Access-Control-Allow-Origin": "\(Self.customScheme)://\(pubId.lowercased())"
-                        ]
-                        guard let response = HTTPURLResponse(
-                            url: url,
-                            statusCode: 304,
-                            httpVersion: "HTTP/1.1",
-                            headerFields: headers
-                        ) else {
-                            urlSchemeTask.didFailWithError(URLError(.cannotParseResponse))
-                            return
-                        }
-                        urlSchemeTask.didReceive(response)
-                        urlSchemeTask.didFinish()
-                    }
-                    return
-                }
+                safeInm = inm
+            } else {
+                safeInm = nil
             }
 
+            // 单次 FFI 完成条件协商与读盘/回源：匹配 ETag 零磁盘读取返回 304，过期 ETag 直接返回 200 正文
             let asset = core.resolveVfs(
                 publicationId: pubId,
                 relativePath: relPath,
                 rangeHeader: rangeHeader,
-                headOnly: isHead
+                headOnly: isHead,
+                ifNoneMatch: safeInm
             )
             DispatchQueue.main.async {
                 guard self != nil, taskRegistry.claimForSingleCompletion(urlSchemeTask) else {
+                    return
+                }
+                if asset.status == 304 {
+                    let headers: [String: String] = [
+                        "ETag": asset.etag,
+                        "Accept-Ranges": "bytes",
+                        "Cache-Control": "private, no-cache",
+                        "Access-Control-Allow-Origin": "\(Self.customScheme)://\(pubId.lowercased())"
+                    ]
+                    guard let response = HTTPURLResponse(
+                        url: url,
+                        statusCode: 304,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: headers
+                    ) else {
+                        urlSchemeTask.didFailWithError(URLError(.cannotParseResponse))
+                        return
+                    }
+                    urlSchemeTask.didReceive(response)
+                    urlSchemeTask.didFinish()
                     return
                 }
                 let advertisedLength: UInt64
@@ -412,21 +407,6 @@ public final class GameWarsWebRuntime: NSObject, WKNavigationDelegate {
                 urlSchemeTask.didFinish()
             }
         }
-    }
-
-    private static func cleanEtagToken(_ raw: Substring) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("W/") {
-            return String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return trimmed
-    }
-
-    private static func etagMatches(_ ifNoneMatch: String, etag: String) -> Bool {
-        let trimmed = ifNoneMatch.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed == "*" { return true }
-        let target = cleanEtagToken(etag[...])
-        return !target.isEmpty && trimmed.split(separator: ",").contains { cleanEtagToken($0) == target }
     }
 
     fileprivate func stopSchemeTask(_ urlSchemeTask: any WKURLSchemeTask) {

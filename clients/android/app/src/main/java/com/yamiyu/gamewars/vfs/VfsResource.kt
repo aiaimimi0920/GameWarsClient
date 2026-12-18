@@ -60,11 +60,6 @@ private class Frame(val data: ByteArray) {
         return start..end
     }
 
-    fun verifyWindow(start: Long, end: Long, size: Long, expectedTag: String) {
-        requireFrame(status == 206 && total == size && etag == expectedTag && etag.isNotEmpty())
-        requireFrame(range == "bytes $start-$end/$size" && (data.size - offset).toLong() == end - start + 1)
-    }
-
     fun empty(length: Long = 0): VfsResource {
         requireFrame(data.size == offset)
         return VfsResource(status, type, range, etag, length, ByteArrayInputStream(ByteArray(0)))
@@ -91,21 +86,33 @@ internal class VfsSource(
         return Frame(data)
     }
 
+    private fun openFirstWindow(range: String): Frame {
+        checkActive()
+        val data = GameWarsCoreJni.nativeVfsOpenFirstWindow(handle, publicationId, path, range)
+            ?: throw IOException("VFS unavailable")
+        checkActive()
+        return Frame(data)
+    }
+
     fun open(range: String = "", head: Boolean = false): VfsResource {
-        // 普通 GET 首次直接取首窗，小文件不额外发 HEAD；显式 Range 先取得归一化区间。
         val full = range.isBlank()
-        val header = if (head || !full) request(range, true) else request("bytes=0-${WINDOW - 1}", false)
-        if (header.status >= 400) return header.empty()
-        requireFrame(header.status == if (head && full) 200 else 206)
-        val span = if (full) 0L until header.total else header.span()
-        val length = span.last - span.first + 1
-        if (head) return header.empty(length)
-        val end = minOf(span.last, span.first + WINDOW - 1)
-        val first = if (full) header else request("bytes=${span.first}-$end", false)
+        if (head) {
+            val header = request(range, true)
+            if (header.status >= 400) return header.empty()
+            requireFrame(header.status == if (full) 200 else 206)
+            val span = if (full) 0L until header.total else header.span()
+            return header.empty(span.last - span.first + 1)
+        }
+        // 普通 GET 与显式 Range 均在单次 JNI 内完成解析并带回上限 256 KiB 的首窗正文。
+        val first = openFirstWindow(range)
         if (first.status >= 400) return first.empty()
-        first.verifyWindow(span.first, end, header.total, header.etag)
+        requireFrame(first.status == if (full) 200 else 206)
+        val span = if (full) 0L until first.total else first.span()
+        val length = span.last - span.first + 1
+        val firstLen = minOf(length, WINDOW.toLong())
+        requireFrame(first.etag.isNotEmpty() && (first.data.size - first.offset).toLong() == firstLen)
         return VfsResource(
-            if (full) 200 else 206, header.type, if (full) null else header.range, header.etag, length,
+            if (full) 200 else 206, first.type, if (full) null else first.range, first.etag, length,
             WindowStream(first, span.first, span.last),
         )
     }

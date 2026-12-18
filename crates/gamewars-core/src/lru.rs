@@ -1,9 +1,11 @@
 //! 内容寻址 LRU 游戏块缓存 + 永久独立存档仓：
 //! - 移动/平板端默认 4 GiB 配额，PC 旗舰端默认 20 GiB 配额；
 //! - 当前正在游玩版本的锁定块（pinned）绝不驱逐；
+//! - 维护 `(last_touch, sha256)` 有序索引，将驱逐规划从 O(N log N) 全表排序降至 O(K log N)；
 //! - 玩家存档按 `(game_id, slot)` 独立永久保存并带 CAS revision，不受包体缓存回收影响。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 pub const MOBILE_DEFAULT_CACHE_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 pub const DESKTOP_DEFAULT_CACHE_QUOTA_BYTES: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB
@@ -11,6 +13,7 @@ pub const MAX_SAVE_SLOT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 
 #[derive(Debug, Clone)]
 struct CachedBlob {
+    key: Arc<str>,
     size: u64,
     last_touch: u64,
 }
@@ -34,8 +37,9 @@ pub struct ContentAddressedCache {
     quota_bytes: u64,
     used_bytes: u64,
     clock: u64,
-    blobs: BTreeMap<String, CachedBlob>,
-    pinned_blobs: BTreeSet<String>,
+    blobs: HashMap<Arc<str>, CachedBlob>,
+    lru_order: BTreeSet<(u64, Arc<str>)>,
+    pinned_blobs: HashSet<Arc<str>>,
     permanent_saves: BTreeMap<(String, String), SaveRecord>,
 }
 
@@ -45,8 +49,9 @@ impl ContentAddressedCache {
             quota_bytes: quota_bytes.max(1024),
             used_bytes: 0,
             clock: 0,
-            blobs: BTreeMap::new(),
-            pinned_blobs: BTreeSet::new(),
+            blobs: HashMap::new(),
+            lru_order: BTreeSet::new(),
+            pinned_blobs: HashSet::new(),
             permanent_saves: BTreeMap::new(),
         }
     }
@@ -78,7 +83,7 @@ impl ContentAddressedCache {
     {
         self.pinned_blobs.clear();
         for hash in hashes {
-            self.pinned_blobs.insert(hash.into());
+            self.pinned_blobs.insert(Arc::<str>::from(hash.into()));
         }
     }
 
@@ -90,8 +95,13 @@ impl ContentAddressedCache {
         let Some(entry) = self.blobs.get_mut(sha256) else {
             return false;
         };
+        let old_touch = entry.last_touch;
         self.clock += 1;
-        entry.last_touch = self.clock;
+        let next_touch = self.clock;
+        entry.last_touch = next_touch;
+        let key = Arc::clone(&entry.key);
+        self.lru_order.remove(&(old_touch, Arc::clone(&key)));
+        self.lru_order.insert((next_touch, key));
         true
     }
 
@@ -107,26 +117,24 @@ impl ContentAddressedCache {
             return Ok(Vec::new());
         }
 
+        let mut evicted = Vec::new();
         if self.used_bytes.saturating_add(size) > self.quota_bytes {
             let target_free = self
                 .used_bytes
                 .saturating_add(size)
                 .saturating_sub(self.quota_bytes);
-            let mut candidates: Vec<(String, u64, u64)> = self
-                .blobs
-                .iter()
-                .filter(|(hash, _)| !self.pinned_blobs.contains(*hash))
-                .map(|(hash, meta)| (hash.clone(), meta.size, meta.last_touch))
-                .collect();
-            candidates.sort_by_key(|(_, _, touch)| *touch);
-
             let mut acc = 0u64;
-            let mut victims = Vec::new();
-            for (hash, sz, _) in candidates {
-                victims.push(hash);
-                acc = acc.saturating_add(sz);
-                if acc >= target_free {
-                    break;
+            let mut victims: Vec<(u64, Arc<str>)> = Vec::new();
+            for (touch, key) in &self.lru_order {
+                if self.pinned_blobs.contains(key) {
+                    continue;
+                }
+                if let Some(meta) = self.blobs.get(key) {
+                    victims.push((*touch, Arc::clone(key)));
+                    acc = acc.saturating_add(meta.size);
+                    if acc >= target_free {
+                        break;
+                    }
                 }
             }
             if acc < target_free {
@@ -141,35 +149,30 @@ impl ContentAddressedCache {
                     available: self.quota_bytes.saturating_sub(self.used_bytes) + unpinned,
                 });
             }
-            let mut evicted = Vec::with_capacity(victims.len());
-            for victim_hash in victims {
-                if let Some(removed) = self.blobs.remove(&victim_hash) {
+            evicted.reserve(victims.len());
+            for (touch, victim_key) in victims {
+                self.lru_order.remove(&(touch, Arc::clone(&victim_key)));
+                if let Some(removed) = self.blobs.remove(&victim_key) {
                     self.used_bytes = self.used_bytes.saturating_sub(removed.size);
-                    evicted.push(victim_hash);
+                    evicted.push(victim_key.to_string());
                 }
             }
-            self.clock += 1;
-            self.used_bytes += size;
-            self.blobs.insert(
-                sha256,
-                CachedBlob {
-                    size,
-                    last_touch: self.clock,
-                },
-            );
-            return Ok(evicted);
         }
 
         self.clock += 1;
-        self.used_bytes += size;
+        let clk = self.clock;
+        self.used_bytes = self.used_bytes.saturating_add(size);
+        let key: Arc<str> = Arc::from(sha256);
+        self.lru_order.insert((clk, Arc::clone(&key)));
         self.blobs.insert(
-            sha256,
+            Arc::clone(&key),
             CachedBlob {
+                key,
                 size,
-                last_touch: self.clock,
+                last_touch: clk,
             },
         );
-        Ok(Vec::new())
+        Ok(evicted)
     }
 
     /// CAS 写入永久存档槽（0 表示新建），任何包体驱逐均不会影响此表。

@@ -140,6 +140,15 @@ GameWarsVfsBuffer gamewars_engine_vfs_resolve_ex(
     bool head_only
 );
 
+GameWarsVfsBuffer gamewars_engine_vfs_resolve_conditional(
+    const GameWarsEngineHandle* handle,
+    const char* publication_id,
+    const char* rel_path,
+    const char* range_header,
+    bool head_only,
+    const char* if_none_match
+);
+
 #ifdef __cplusplus
 }
 #endif

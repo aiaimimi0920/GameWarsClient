@@ -575,6 +575,25 @@ pub unsafe extern "C" fn gamewars_engine_vfs_resolve_ex(
     range_header: *const c_char,
     head_only: bool,
 ) -> GameWarsVfsBuffer {
+    gamewars_engine_vfs_resolve_conditional(
+        handle,
+        publication_id,
+        rel_path,
+        range_header,
+        head_only,
+        ptr::null(),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gamewars_engine_vfs_resolve_conditional(
+    handle: *const GameWarsEngineHandle,
+    publication_id: *const c_char,
+    rel_path: *const c_char,
+    range_header: *const c_char,
+    head_only: bool,
+    if_none_match: *const c_char,
+) -> GameWarsVfsBuffer {
     guard_ffi(
         GameWarsVfsBuffer {
             status: 500,
@@ -595,7 +614,8 @@ pub unsafe extern "C" fn gamewars_engine_vfs_resolve_ex(
                 return GameWarsVfsBuffer::status_only(400, 0, None);
             };
             let range = opt_cstr(range_header).filter(|s| !s.is_empty());
-            match engine.vfs_resolve_request(pub_id, path, range, head_only) {
+            let inm = opt_cstr(if_none_match).filter(|s| !s.is_empty());
+            match engine.vfs_resolve_conditional(pub_id, path, range, head_only, inm) {
                 Ok(res) => {
                     let mut body = res.body;
                     let (data_ptr, data_len, cap) = if body.capacity() == 0 {

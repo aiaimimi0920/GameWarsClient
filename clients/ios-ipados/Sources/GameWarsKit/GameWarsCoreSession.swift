@@ -170,18 +170,24 @@ public final class GameWarsCoreSession: @unchecked Sendable {
         return String(cString: ptr)
     }
 
-    /// 零中间文件直通读取本地 4 GiB 内容寻址块仓或按需流式回源（支持 HEAD 与 HTTP 206 / 416 Range）。
+    /// 零中间文件直通读取本地 4 GiB 内容寻址块仓或按需流式回源（支持单次条件协商 304、HEAD 与 HTTP 206 / 416 Range）。
     public func resolveVfs(
         publicationId: String,
         relativePath: String,
         rangeHeader: String?,
-        headOnly: Bool = false
+        headOnly: Bool = false,
+        ifNoneMatch: String? = nil
     ) -> GameWarsVfsResolvedAsset {
         let range = rangeHeader ?? ""
+        let inm = ifNoneMatch ?? ""
         let buf = publicationId.withCString { pubPtr in
             relativePath.withCString { pathPtr in
                 range.withCString { rangePtr in
-                    gamewars_engine_vfs_resolve_ex(handle, pubPtr, pathPtr, rangePtr, headOnly)
+                    inm.withCString { inmPtr in
+                        gamewars_engine_vfs_resolve_conditional(
+                            handle, pubPtr, pathPtr, rangePtr, headOnly, inmPtr
+                        )
+                    }
                 }
             }
         }

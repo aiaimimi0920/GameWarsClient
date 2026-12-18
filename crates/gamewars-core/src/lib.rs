@@ -18,6 +18,8 @@ mod catalog_sync_tests;
 mod engine_prewarm_tests;
 #[cfg(test)]
 mod vfs_resource_tests;
+#[cfg(test)]
+mod cache_workload_tests;
 
 #[cfg(test)]
 mod tests {

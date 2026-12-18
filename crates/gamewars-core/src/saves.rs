@@ -176,12 +176,13 @@ impl AccountSaveStore {
         Ok(())
     }
 
-    fn slot_file_path(
+    fn slot_file_path_inner(
         &self,
         namespace: &str,
         game_id: &str,
         slot: &str,
-    ) -> Result<PathBuf, StorageError> {
+        create_dirs: bool,
+    ) -> Result<Option<PathBuf>, StorageError> {
         let ns = normalize_save_id(namespace);
         let gid = normalize_save_id(game_id);
         let sl = normalize_save_id(slot);
@@ -192,10 +193,24 @@ impl AccountSaveStore {
         verify_dir_no_symlink(&ns_dir)?;
         let dir = ns_dir.join(&gid);
         verify_dir_no_symlink(&dir)?;
-        fs::create_dir_all(&dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        if create_dirs {
+            fs::create_dir_all(&dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        } else if !dir.is_dir() {
+            return Ok(None);
+        }
         let file_path = dir.join(format!("{sl}.json"));
         verify_dir_no_symlink(&file_path)?;
-        Ok(file_path)
+        Ok(Some(file_path))
+    }
+
+    fn slot_file_path(
+        &self,
+        namespace: &str,
+        game_id: &str,
+        slot: &str,
+    ) -> Result<PathBuf, StorageError> {
+        self.slot_file_path_inner(namespace, game_id, slot, true)?
+            .ok_or_else(|| StorageError::Io("save_directory_unavailable".into()))
     }
 
     pub fn conflict_dir(&self, namespace: &str, game_id: &str) -> Result<PathBuf, StorageError> {
@@ -245,7 +260,9 @@ impl AccountSaveStore {
         let ns = normalize_save_id(namespace);
         let gid = normalize_save_id(game_id);
         let sl = normalize_save_id(slot);
-        let path = self.slot_file_path(&ns, &gid, &sl)?;
+        let Some(path) = self.slot_file_path_inner(&ns, &gid, &sl, false)? else {
+            return Ok(None);
+        };
         let (_, rec) = Self::read_save_from_verified_path(&path, &ns, &gid, &sl)?;
         Ok(rec)
     }
@@ -456,7 +473,9 @@ impl AccountSaveStore {
         let ns = normalize_save_id(namespace);
         let gid = normalize_save_id(game_id);
         let sl = normalize_save_id(slot);
-        let path = self.slot_file_path(&ns, &gid, &sl)?;
+        let Some(path) = self.slot_file_path_inner(&ns, &gid, &sl, false)? else {
+            return Ok(None);
+        };
         let (existed, prior) = Self::read_save_from_verified_path(&path, &ns, &gid, &sl)?;
         if !existed {
             return Ok(None);

@@ -1,17 +1,15 @@
-//! `GameWarsEngine` 数据面实现：无全局锁 VFS 协议解析（Range 206 / 416、HEAD 零载荷、同块 single-flight、撤销前置拦截）
-//! 与账户分仓 CAS 存档协调器。
+//! VFS 数据面：锁外读盘与回源、条件协商和交付前代际校验。
+mod session;
 
 use crate::cloud::CloudError;
-use crate::cloud::UploadVersionReceipt;
 use crate::engine::{EngineError, GameWarsEngine};
 use crate::manifest::{content_type_for_path, is_hex64, is_safe_relative_path, is_valid_object_id};
-use crate::saves::{derive_save_namespace, ExpectedLocalSave, SaveSlotRecord, SaveSyncState};
 use crate::scheduler::{IoPriority, SchedulerPermit};
 use crate::storage::StorageError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,22 +25,53 @@ pub struct VfsResponse {
     pub body: Vec<u8>,
 }
 
-impl VfsResponse {
-    fn file(
-        sha: &str,
-        content_type: String,
-        total_size: u64,
-        range: Option<(u64, u64)>,
-        from_disk_cache: bool,
-        body: Vec<u8>,
-    ) -> Self {
-        Self {
-            status: if range.is_some() { 206 } else { 200 },
-            content_type,
-            total_size,
-            content_range: range.map(|(start, end)| format!("bytes {start}-{end}/{total_size}")),
+#[derive(Default)]
+struct RequestOptions<'a> {
+    range: Option<&'a str>,
+    if_none_match: Option<&'a str>,
+    head: bool,
+    prewarm: Option<u64>,
+    require_authorized: bool,
+    first_window: bool,
+}
+
+struct ReadPlan {
+    range: Option<(u64, u64)>,
+    read_range: Option<(u64, u64)>,
+    not_modified: bool,
+    metadata_only: bool,
+}
+
+impl RequestOptions<'_> {
+    fn plan(&self, sha: &str, size: u64) -> Result<ReadPlan, EngineError> {
+        let range = parse_single_http_range(self.range, size)?;
+        let not_modified = range.is_none() && self.if_none_match.is_some_and(|raw| {
+            if raw.len() > 512 { return false; }
+            raw.trim() == "*" || raw.split(',').any(|item| {
+                let token = item.trim();
+                let tag = token.strip_prefix("W/").unwrap_or(token).trim();
+                tag.strip_prefix('"').and_then(|s| s.strip_suffix('"')) == Some(&sha[..32])
+            })
+        });
+        // Android 帧头保留请求的完整区间，正文只取首窗；续窗仍逐次校验身份与长度。
+        let read_range = if self.first_window && size > 0 {
+            let (start, end) = range.unwrap_or((0, size - 1));
+            Some((start, end.min(start.saturating_add(256 * 1024 - 1))))
+        } else { range };
+        Ok(ReadPlan { range, read_range, not_modified,
+            metadata_only: self.head || self.prewarm.is_some() || not_modified })
+    }
+}
+
+impl ReadPlan {
+    fn response(&self, sha: &str, path: &str, size: u64, cached: bool, body: Vec<u8>) -> VfsResponse {
+        VfsResponse {
+            status: if self.not_modified { 304 } else if self.range.is_some() { 206 } else { 200 },
+            content_type: content_type_for_path(path).to_string(),
+            total_size: size,
+            content_range: self.range.map(|(start, end)| format!("bytes {start}-{end}/{size}")),
             etag: format!("\"{}\"", &sha[..32]),
-            from_disk_cache,
+            from_disk_cache: cached,
             body,
         }
     }
@@ -120,31 +149,49 @@ impl GameWarsEngine {
     }
 
     pub fn vfs_resolve_request(
-        &self,
-        publication_id: &str,
-        rel_path: &str,
-        range_header: Option<&str>,
-        head_only: bool,
+        &self, publication_id: &str, rel_path: &str, range_header: Option<&str>, head_only: bool,
     ) -> Result<VfsResponse, EngineError> {
-        self.vfs_resolve_inner(publication_id, rel_path, range_header, head_only, false)
+        self.vfs_resolve_conditional(publication_id, rel_path, range_header, head_only, None)
+    }
+
+    pub fn vfs_resolve_conditional(
+        &self, publication_id: &str, rel_path: &str, range: Option<&str>, head: bool,
+        if_none_match: Option<&str>,
+    ) -> Result<VfsResponse, EngineError> {
+        self.vfs_resolve_inner(publication_id, rel_path, RequestOptions {
+            range, head, if_none_match, ..Default::default()
+        })
+    }
+
+    /// 桌面协议仅允许已加载的发布；鉴权与清单查询共享同一份控制面快照。
+    pub fn vfs_resolve_authorized(
+        &self, publication_id: &str, rel_path: &str, range: Option<&str>, head: bool,
+        if_none_match: Option<&str>,
+    ) -> Result<VfsResponse, EngineError> {
+        self.vfs_resolve_inner(publication_id, rel_path, RequestOptions {
+            range, head, if_none_match, require_authorized: true, ..Default::default()
+        })
+    }
+
+    /// 窗口流首帧：状态和 Content-Range 描述整个请求，正文上限为 256 KiB。
+    pub fn vfs_resolve_first_window(
+        &self, publication_id: &str, rel_path: &str, range: Option<&str>,
+    ) -> Result<VfsResponse, EngineError> {
+        self.vfs_resolve_inner(publication_id, rel_path, RequestOptions {
+            range, first_window: true, ..Default::default()
+        })
     }
 
     pub(crate) fn vfs_prewarm_only(
-        &self,
-        publication_id: &str,
-        rel_path: &str,
+        &self, publication_id: &str, rel_path: &str, generation: u64,
     ) -> Result<(), EngineError> {
-        self.vfs_resolve_inner(publication_id, rel_path, None, false, true)
-            .map(|_| ())
+        self.vfs_resolve_inner(publication_id, rel_path, RequestOptions {
+            prewarm: Some(generation), ..Default::default()
+        }).map(|_| ())
     }
 
     fn vfs_resolve_inner(
-        &self,
-        publication_id: &str,
-        rel_path: &str,
-        range_header: Option<&str>,
-        head_only: bool,
-        discard_body: bool,
+        &self, publication_id: &str, rel_path: &str, options: RequestOptions<'_>,
     ) -> Result<VfsResponse, EngineError> {
         if !is_valid_object_id(publication_id) {
             return Err(EngineError::InvalidInput(publication_id.to_string()));
@@ -153,144 +200,95 @@ impl GameWarsEngine {
         if !is_safe_relative_path(clean_path) {
             return Err(EngineError::InvalidInput(clean_path.to_string()));
         }
-        let mime = content_type_for_path(clean_path).to_string();
-        let skip_payload = head_only || discard_body;
-
-        let (known_entry, trusted_manifest, client, expected_origin, feed_gen) = {
+        let (known_entry, trusted_manifest, feed_gen, epoch) = {
             let ctrl = self.control.lock();
             if ctrl.revoked_publications.contains(publication_id) {
                 return Err(EngineError::PublicationRevoked(publication_id.to_string()));
             }
             let reg = ctrl.manifests.get(publication_id);
-            let entry = reg.and_then(|m| m.files.get(clean_path)).cloned();
-            let trusted = reg.map(|m| m.trusted_manifest).unwrap_or(false);
-            (
-                entry,
-                trusted,
-                ctrl.api_client.clone(),
-                ctrl.api_client.origin().to_string(),
-                ctrl.feed_generation,
-            )
+            if options.require_authorized && reg.is_none() && !ctrl.feed.has_publication(publication_id) {
+                return Err(EngineError::UnauthorizedPublication(publication_id.into()));
+            }
+            (reg.and_then(|m| m.files.get(clean_path)).cloned(),
+             reg.is_some_and(|m| m.trusted_manifest), ctrl.feed_generation,
+             self.delivery_epoch.load(Ordering::Relaxed))
         };
-
-        let verify_still_deliverable = || -> Result<(), EngineError> {
-            let ctrl = self.control.lock();
+        let validate = |ctrl: &crate::engine::ControlState| -> Result<(), EngineError> {
             if ctrl.revoked_publications.contains(publication_id) {
                 return Err(EngineError::PublicationRevoked(publication_id.to_string()));
             }
-            if ctrl.api_client.origin() != expected_origin || ctrl.feed_generation != feed_gen {
-                return Err(EngineError::SessionRevoked(
-                    "VFS_SUPERSEDED_BY_FEED_OR_ORIGIN_CHANGE".into(),
-                ));
+            // 切换源地址也递增 feed_generation，不能把旧请求转发给新源。
+            if ctrl.feed_generation != feed_gen {
+                return Err(EngineError::SessionRevoked("VFS_SUPERSEDED_BY_FEED_OR_ORIGIN_CHANGE".into()));
             }
             Ok(())
         };
-
-        if let Some((ref sha, known_size)) = known_entry {
-            if is_hex64(sha) {
-                if let Some(total_size) = self.storage.blob_size(sha) {
-                    let parsed_range = parse_single_http_range(range_header, total_size)?;
-                    match self
-                        .storage
-                        .read_blob_slice(sha, parsed_range, skip_payload)
-                    {
-                        Ok(Some((bytes, total))) => {
-                            verify_still_deliverable()?;
-                            return Ok(VfsResponse::file(
-                                sha,
-                                mime,
-                                total,
-                                parsed_range,
-                                true,
-                                bytes,
-                            ));
-                        }
-                        Err(StorageError::RangeNotSatisfiable { total_size }) => {
-                            return Err(EngineError::RangeNotSatisfiable { total_size });
-                        }
-                        Ok(None) | Err(_) => {}
+        let verify_still_deliverable = || {
+            if self.delivery_epoch.load(Ordering::Acquire) == epoch { Ok(()) }
+            else { validate(&self.control.lock()) }
+        };
+        let cached = |sha: &str| -> Result<Option<VfsResponse>, EngineError> {
+            let Some(blob) = self.storage.indexed_blob(sha) else { return Ok(None) };
+            let plan = options.plan(sha, blob.size())?;
+            let Some((bytes, total)) = (match blob.read(plan.read_range, plan.metadata_only) {
+                Ok(res) => res,
+                Err(StorageError::RangeNotSatisfiable { total_size }) => {
+                    return Err(EngineError::RangeNotSatisfiable { total_size });
+                }
+                Err(_) => None,
+            }) else {
+                return Ok(None);
+            };
+            verify_still_deliverable()?;
+            Ok(Some(plan.response(sha, clean_path, total, true, bytes)))
+        };
+        if let Some((sha, known_size)) = &known_entry {
+            if !is_hex64(sha) {
+                return Err(EngineError::IntegrityViolation(format!("{clean_path}: invalid manifest sha256")));
+            }
+            if let Some(hit) = cached(sha)? { return Ok(hit); }
+            if trusted_manifest {
+                if let Some(total) = *known_size {
+                    let plan = options.plan(sha, total)?;
+                    verify_still_deliverable()?;
+                    if options.head || plan.not_modified {
+                        return Ok(plan.response(sha, clean_path, total, false, Vec::new()));
                     }
                 }
-                if head_only && trusted_manifest {
-                    if let Some(total_size) = known_size {
-                        verify_still_deliverable()?;
-                        let parsed_range = parse_single_http_range(range_header, total_size)?;
-                        return Ok(VfsResponse::file(
-                            sha,
-                            mime,
-                            total_size,
-                            parsed_range,
-                            false,
-                            Vec::new(),
-                        ));
-                    }
-                }
-            } else if trusted_manifest {
-                return Err(EngineError::IntegrityViolation(format!(
-                    "{clean_path}: invalid manifest sha256"
-                )));
             }
+        } else if trusted_manifest {
+            return Err(EngineError::NotFound(format!("{publication_id}/{clean_path}")));
         }
 
-        if trusted_manifest && known_entry.is_none() {
-            return Err(EngineError::NotFound(format!(
-                "{publication_id}/{clean_path}"
-            )));
-        }
-
-        // 可信清单已给出长度时，非法冷 Range 无需下载、哈希和写入整个块。
-        // 缓存命中仍由上面的实际缓存长度判定，未知长度保留回源路径。
-        if trusted_manifest {
-            if let Some((_, Some(size))) = known_entry.as_ref() {
-                verify_still_deliverable()?;
-                parse_single_http_range(range_header, *size)?;
-            }
-        }
-
-        let flight_key = match known_entry.as_ref().map(|(s, _)| s.as_str()) {
-            Some(sha) if is_hex64(sha) => format!("{publication_id}:sha:{sha}"),
-            _ => format!("{publication_id}:path:{clean_path}"),
+        let flight_key = match &known_entry {
+            Some((sha, _)) => format!("{publication_id}:sha:{sha}"),
+            None => format!("{publication_id}:path:{clean_path}"),
         };
         let flight_lock = self.single_flight_mutex(&flight_key);
         let _flight_guard = flight_lock.lock();
-
-        let recheck_sha = {
+        let (recheck_sha, client) = {
             let ctrl = self.control.lock();
-            if ctrl.revoked_publications.contains(publication_id) {
-                return Err(EngineError::PublicationRevoked(publication_id.to_string()));
-            }
-            ctrl.manifests
-                .get(publication_id)
-                .and_then(|m| m.files.get(clean_path))
-                .map(|(s, _)| s.clone())
+            validate(&ctrl)?;
+            (ctrl.manifests.get(publication_id).and_then(|m| m.files.get(clean_path))
+                .map(|(s, _)| s.clone()), ctrl.api_client.clone())
         };
-        if let Some(ref sha) = recheck_sha {
-            if let Some(total_size) = self.storage.blob_size(sha) {
-                let parsed_range = parse_single_http_range(range_header, total_size)?;
-                if let Some((bytes, total)) =
-                    self.storage.read_blob_slice(sha, parsed_range, skip_payload)?
-                {
-                    verify_still_deliverable()?;
-                    return Ok(VfsResponse::file(
-                        sha,
-                        mime,
-                        total,
-                        parsed_range,
-                        true,
-                        bytes,
-                    ));
-                }
-            }
+        if let Some(sha) = recheck_sha.as_deref() {
+            if let Some(hit) = cached(sha)? { return Ok(hit); }
         }
 
         let _p0_permit = {
             let mut sched = self.scheduler.lock();
-            if !sched.try_acquire_p0() {
-                return Err(EngineError::Cloud(CloudError::Transport(
-                    "VFS_CONCURRENCY_BUDGET_EXHAUSTED".into(),
-                )));
+            if let Some(generation) = options.prewarm {
+                if self.is_play_io_locked() || sched.is_play_mode_locked() || generation != sched.background_generation() {
+                    return Err(EngineError::SessionRevoked("PREWARM_SUPERSEDED".into()));
+                }
+                None
+            } else {
+                if !sched.try_acquire_p0() {
+                    return Err(EngineError::Cloud(CloudError::Transport("VFS_CONCURRENCY_BUDGET_EXHAUSTED".into())));
+                }
+                Some(SchedulerPermit::wrap(self.scheduler.clone(), IoPriority::P0ActiveGameVfs))
             }
-            SchedulerPermit::wrap(self.scheduler.clone(), IoPriority::P0ActiveGameVfs)
         };
 
         let tmp_path = self.storage.next_unique_tmp_path("net");
@@ -306,7 +304,7 @@ impl GameWarsEngine {
                 let _ = fs::remove_file(&tmp_path);
                 self.evict_unlisted_publication_if_generation(
                     publication_id,
-                    &expected_origin,
+                    client.origin(),
                     feed_gen,
                 );
                 verify_still_deliverable()?;
@@ -355,14 +353,7 @@ impl GameWarsEngine {
             .commit_verified_tmp_file(&tmp_path, &sha, total, Some(publication_id))?;
         {
             let mut ctrl = self.control.lock();
-            if ctrl.revoked_publications.contains(publication_id) {
-                return Err(EngineError::PublicationRevoked(publication_id.to_string()));
-            }
-            if ctrl.api_client.origin() != expected_origin || ctrl.feed_generation != feed_gen {
-                return Err(EngineError::SessionRevoked(
-                    "VFS_SUPERSEDED_BY_FEED_OR_ORIGIN_CHANGE".into(),
-                ));
-            }
+            validate(&ctrl)?;
             ctrl.manifests
                 .entry(publication_id.to_string())
                 .or_default()
@@ -370,467 +361,12 @@ impl GameWarsEngine {
                 .insert(clean_path.to_string(), (sha.clone(), Some(total)));
         }
 
-        let parsed_range = parse_single_http_range(range_header, total)?;
-        if skip_payload {
-            return Ok(VfsResponse::file(
-                &sha,
-                mime,
-                total,
-                parsed_range,
-                false,
-                Vec::new(),
-            ));
-        }
-        let body = match self.storage.read_blob_slice(&sha, parsed_range, false)? {
-            Some((bytes, _)) => bytes,
-            None => {
-                return Err(EngineError::Storage(StorageError::Io(
-                    "committed_blob_missing_immediately".into(),
-                )));
-            }
+        let plan = options.plan(&sha, total)?;
+        let body = if plan.metadata_only { Vec::new() } else {
+            self.storage.read_blob_slice(&sha, plan.read_range, false)?
+                .ok_or_else(|| EngineError::Storage(StorageError::Io("committed_blob_missing_immediately".into())))?.0
         };
-        Ok(VfsResponse::file(
-            &sha,
-            mime,
-            total,
-            parsed_range,
-            false,
-            body,
-        ))
-    }
-
-    fn verify_bound_session_ticket(
-        &self,
-        session_id: &str,
-    ) -> Result<
-        (
-            String,
-            String,
-            u64,
-            Option<String>,
-            crate::cloud::GameWarsCloudClient,
-        ),
-        EngineError,
-    > {
-        if session_id.trim().is_empty() {
-            return Err(EngineError::SessionRevoked("MISSING_SESSION_ID".into()));
-        }
-        let ctrl = self.control.lock();
-        let ticket = ctrl
-            .feed
-            .active_ticket()
-            .filter(|t| t.session_id == session_id)
-            .ok_or_else(|| EngineError::SessionRevoked("PLAY_SESSION_INACTIVE".into()))?;
-        let origin = ctrl.api_client.origin().to_string();
-        let cur_principal = ctrl.session.as_ref().map(|s| s.principal.as_str());
-        let cur_ns = derive_save_namespace(&origin, cur_principal);
-        if ctrl.auth_generation != ticket.auth_generation || cur_ns != ticket.save_namespace {
-            return Err(EngineError::SessionRevoked(
-                "SESSION_AUTH_GENERATION_MISMATCH".into(),
-            ));
-        }
-        Ok((
-            ticket.save_namespace.clone(),
-            ticket.game_id.clone(),
-            ticket.auth_generation,
-            ctrl.session.as_ref().map(|s| s.access_token.clone()),
-            ctrl.api_client.clone(),
-        ))
-    }
-
-    /// 供游戏运行态桥调用的会话级存档接口：强制核验 `sessionId + auth_generation + save_namespace` 全链路一致。
-    pub fn save_session_slot(
-        &self,
-        session_id: &str,
-        slot: &str,
-        data: serde_json::Value,
-    ) -> Result<SaveSlotRecord, EngineError> {
-        let (namespace, game_id, auth_gen, bearer_opt, client) =
-            self.verify_bound_session_ticket(session_id)?;
-        self.save_slot_with_bound_auth(
-            Some(session_id),
-            &namespace,
-            &game_id,
-            auth_gen,
-            bearer_opt,
-            client,
-            slot,
-            data,
-        )
-    }
-
-    pub fn load_session_slot(
-        &self,
-        session_id: &str,
-        slot: &str,
-    ) -> Result<Option<SaveSlotRecord>, EngineError> {
-        let (namespace, game_id, auth_gen, bearer_opt, client) =
-            self.verify_bound_session_ticket(session_id)?;
-        self.load_slot_with_bound_auth(
-            Some(session_id),
-            &namespace,
-            &game_id,
-            auth_gen,
-            bearer_opt,
-            client,
-            slot,
-        )
-    }
-
-    pub fn save_game_slot(
-        &self,
-        game_id: &str,
-        slot: &str,
-        data: serde_json::Value,
-    ) -> Result<SaveSlotRecord, EngineError> {
-        let (namespace, sess, client) = self.current_auth_context();
-        let auth_gen = sess
-            .as_ref()
-            .map(|(_, _, g)| *g)
-            .unwrap_or_else(|| self.control.lock().auth_generation);
-        let bearer_opt = sess.map(|(_, tok, _)| tok);
-        self.save_slot_with_bound_auth(
-            None, &namespace, game_id, auth_gen, bearer_opt, client, slot, data,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn save_slot_with_bound_auth(
-        &self,
-        required_session_id: Option<&str>,
-        namespace: &str,
-        game_id: &str,
-        auth_gen: u64,
-        bearer_opt: Option<String>,
-        client: crate::cloud::GameWarsCloudClient,
-        slot: &str,
-        data: serde_json::Value,
-    ) -> Result<SaveSlotRecord, EngineError> {
-        let slot_lock = self.saves.slot_mutex(namespace, game_id, slot);
-        let check_session_valid = || -> Result<(), EngineError> {
-            if let Some(sid) = required_session_id {
-                self.verify_bound_session_ticket(sid).map(|_| ())
-            } else if self.control.lock().auth_generation != auth_gen {
-                Err(EngineError::SessionRevoked(
-                    "AUTH_GENERATION_CHANGED".into(),
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        let (staged, base_remote_rev) = {
-            let _guard = slot_lock.lock();
-            check_session_valid()?;
-            let res = self.saves.stage_local_write(
-                &self.storage,
-                namespace,
-                game_id,
-                slot,
-                &self.platform,
-                data.clone(),
-                bearer_opt.is_some(),
-            )?;
-            check_session_valid()?;
-            res
-        };
-
-        let Some(bearer) = bearer_opt else {
-            return Ok(staged);
-        };
-
-        match client.push_cloud_save_cas(
-            &bearer,
-            game_id,
-            slot,
-            base_remote_rev,
-            &self.platform,
-            &data,
-        ) {
-            Ok(ack) => {
-                let _guard = slot_lock.lock();
-                check_session_valid()?;
-                if let Some(committed) = self.saves.commit_cloud_ack_cas(
-                    &self.storage,
-                    namespace,
-                    staged.local_generation,
-                    ack.revision,
-                    ack.updated_at_ms,
-                    game_id,
-                    slot,
-                )? {
-                    return Ok(committed);
-                }
-                Ok(self
-                    .saves
-                    .read_save(namespace, game_id, slot)?
-                    .unwrap_or(staged))
-            }
-            Err(CloudError::SaveRevisionConflict { current_revision }) => {
-                let remote = client.pull_cloud_save(&bearer, game_id, slot)?;
-                let _guard = slot_lock.lock();
-                check_session_valid()?;
-                if let Some(remote_data) = remote.data {
-                    let authoritative = SaveSlotRecord {
-                        namespace: namespace.to_string(),
-                        game_id: game_id.to_string(),
-                        slot: slot.to_string(),
-                        revision: remote.revision,
-                        local_generation: staged.local_generation,
-                        sha256: remote.sha256.unwrap_or_default(),
-                        size: remote.size,
-                        client_platform: remote
-                            .client_platform
-                            .unwrap_or_else(|| "cloud".to_string()),
-                        updated_at_ms: 0,
-                        dirty_for_cloud: false,
-                        sync_state: SaveSyncState::SyncedCloud,
-                        data: remote_data,
-                    };
-                    self.saves.apply_remote_authoritative_cas(
-                        &self.storage,
-                        namespace,
-                        ExpectedLocalSave::Generation(staged.local_generation),
-                        authoritative,
-                        true,
-                    )?;
-                }
-                Err(EngineError::Cloud(CloudError::SaveRevisionConflict {
-                    current_revision: remote.revision.max(current_revision),
-                }))
-            }
-            Err(_) => {
-                let _guard = slot_lock.lock();
-                check_session_valid()?;
-                Ok(staged)
-            }
-        }
-    }
-
-    pub fn load_game_slot(
-        &self,
-        game_id: &str,
-        slot: &str,
-    ) -> Result<Option<SaveSlotRecord>, EngineError> {
-        let (namespace, sess, client) = self.current_auth_context();
-        let auth_gen = sess
-            .as_ref()
-            .map(|(_, _, g)| *g)
-            .unwrap_or_else(|| self.control.lock().auth_generation);
-        let bearer_opt = sess.map(|(_, tok, _)| tok);
-        self.load_slot_with_bound_auth(
-            None, &namespace, game_id, auth_gen, bearer_opt, client, slot,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn load_slot_with_bound_auth(
-        &self,
-        required_session_id: Option<&str>,
-        namespace: &str,
-        game_id: &str,
-        auth_gen: u64,
-        bearer_opt: Option<String>,
-        client: crate::cloud::GameWarsCloudClient,
-        slot: &str,
-    ) -> Result<Option<SaveSlotRecord>, EngineError> {
-        let slot_lock = self.saves.slot_mutex(namespace, game_id, slot);
-        let local = {
-            let _guard = slot_lock.lock();
-            if let Some(sid) = required_session_id {
-                self.verify_bound_session_ticket(sid)?;
-            }
-            self.saves.read_save(namespace, game_id, slot)?
-        };
-        let expected_local = match local.as_ref() {
-            Some(rec) => ExpectedLocalSave::Generation(rec.local_generation),
-            None => ExpectedLocalSave::Missing,
-        };
-
-        if let Some(bearer) = bearer_opt {
-            if let Ok(remote) = client.pull_cloud_save(&bearer, game_id, slot) {
-                if let Some(sid) = required_session_id {
-                    self.verify_bound_session_ticket(sid)?;
-                } else if self.control.lock().auth_generation != auth_gen {
-                    return Err(EngineError::SessionRevoked(
-                        "AUTH_CHANGED_DURING_CLOUD_LOAD".into(),
-                    ));
-                }
-                let local_rev = local.as_ref().map(|l| l.revision).unwrap_or(0);
-                if remote.revision > local_rev {
-                    if let Some(data) = remote.data {
-                        let authoritative = SaveSlotRecord {
-                            namespace: namespace.to_string(),
-                            game_id: game_id.to_string(),
-                            slot: slot.to_string(),
-                            revision: remote.revision,
-                            local_generation: local
-                                .as_ref()
-                                .map(|l| l.local_generation)
-                                .unwrap_or(0),
-                            sha256: remote.sha256.unwrap_or_default(),
-                            size: remote.size,
-                            client_platform: remote
-                                .client_platform
-                                .unwrap_or_else(|| "cloud".to_string()),
-                            updated_at_ms: 0,
-                            dirty_for_cloud: false,
-                            sync_state: SaveSyncState::SyncedCloud,
-                            data,
-                        };
-                        let _guard = slot_lock.lock();
-                        if let Some(sid) = required_session_id {
-                            self.verify_bound_session_ticket(sid)?;
-                        } else if self.control.lock().auth_generation != auth_gen {
-                            return Err(EngineError::SessionRevoked(
-                                "AUTH_CHANGED_DURING_CLOUD_LOAD".into(),
-                            ));
-                        }
-                        if let Some(applied) = self.saves.apply_remote_authoritative_cas(
-                            &self.storage,
-                            namespace,
-                            expected_local,
-                            authoritative,
-                            false,
-                        )? {
-                            return Ok(Some(applied));
-                        }
-                        return Ok(self.saves.read_save(namespace, game_id, slot)?);
-                    }
-                }
-            } else if let Some(sid) = required_session_id {
-                self.verify_bound_session_ticket(sid)?;
-            } else if self.control.lock().auth_generation != auth_gen {
-                return Err(EngineError::SessionRevoked(
-                    "AUTH_CHANGED_DURING_CLOUD_LOAD".into(),
-                ));
-            }
-        }
-        if let Some(sid) = required_session_id {
-            self.verify_bound_session_ticket(sid)?;
-        }
-        Ok(local)
-    }
-
-    pub fn list_local_saves(&self, game_id: &str) -> Result<Vec<SaveSlotRecord>, EngineError> {
-        let (namespace, _, _) = self.current_auth_context();
-        Ok(self.saves.list_saves(&namespace, game_id)?)
-    }
-
-    pub fn list_session_saves(&self, session_id: &str) -> Result<Vec<SaveSlotRecord>, EngineError> {
-        let (namespace, game_id, _, _, _) = self.verify_bound_session_ticket(session_id)?;
-        Ok(self.saves.list_saves(&namespace, &game_id)?)
-    }
-
-    pub fn delete_session_slot(&self, session_id: &str, slot: &str) -> Result<bool, EngineError> {
-        let (namespace, game_id, auth_gen, bearer_opt, client) =
-            self.verify_bound_session_ticket(session_id)?;
-        self.delete_slot_with_bound_auth(
-            Some(session_id),
-            &namespace,
-            &game_id,
-            auth_gen,
-            bearer_opt,
-            client,
-            slot,
-        )
-    }
-
-    pub fn delete_game_slot(&self, game_id: &str, slot: &str) -> Result<bool, EngineError> {
-        let (namespace, sess, client) = self.current_auth_context();
-        let auth_gen = sess
-            .as_ref()
-            .map(|(_, _, g)| *g)
-            .unwrap_or_else(|| self.control.lock().auth_generation);
-        let bearer_opt = sess.map(|(_, tok, _)| tok);
-        self.delete_slot_with_bound_auth(
-            None, &namespace, game_id, auth_gen, bearer_opt, client, slot,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn delete_slot_with_bound_auth(
-        &self,
-        required_session_id: Option<&str>,
-        namespace: &str,
-        game_id: &str,
-        auth_gen: u64,
-        bearer_opt: Option<String>,
-        client: crate::cloud::GameWarsCloudClient,
-        slot: &str,
-    ) -> Result<bool, EngineError> {
-        let slot_lock = self.saves.slot_mutex(namespace, game_id, slot);
-        let check_valid = || -> Result<(), EngineError> {
-            if let Some(sid) = required_session_id {
-                self.verify_bound_session_ticket(sid).map(|_| ())
-            } else if self.control.lock().auth_generation != auth_gen {
-                Err(EngineError::SessionRevoked(
-                    "AUTH_GENERATION_CHANGED".into(),
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        let local_existed = {
-            let _guard = slot_lock.lock();
-            check_valid()?;
-            self.saves
-                .delete_local_save(namespace, game_id, slot)?
-                .is_some()
-        };
-        let mut remote_deleted = false;
-        if let Some(bearer) = bearer_opt {
-            remote_deleted = client.delete_remote_save(&bearer, game_id, slot, None)?;
-            check_valid()?;
-        }
-        Ok(local_existed || remote_deleted)
-    }
-
-    pub fn list_conflict_backups(&self, game_id: &str) -> Result<Vec<PathBuf>, EngineError> {
-        let (namespace, _, _) = self.current_auth_context();
-        Ok(self.saves.list_conflict_backups(&namespace, game_id)?)
-    }
-
-    pub fn clear_evictable_cache(&self) -> Result<usize, EngineError> {
-        Ok(self.storage.clear_evictable_blobs()?)
-    }
-
-    pub fn set_cache_quota_bytes(&self, quota_bytes: u64) -> Result<Vec<String>, EngineError> {
-        Ok(self.storage.set_quota_bytes(quota_bytes)?)
-    }
-
-    pub fn upload_creator_version(
-        &self,
-        game_id: &str,
-        game_revision: u64,
-        label: &str,
-        source_dir: &Path,
-    ) -> Result<UploadVersionReceipt, EngineError> {
-        let (client, bearer) = {
-            let ctrl = self.control.lock();
-            let tok = ctrl
-                .session
-                .as_ref()
-                .map(|s| s.access_token.clone())
-                .ok_or(EngineError::Cloud(CloudError::IdentityRequired))?;
-            (ctrl.api_client.clone(), tok)
-        };
-        Ok(client.upload_and_submit_version(&bearer, game_id, game_revision, label, source_dir)?)
-    }
-
-    pub fn auto_upload_creator_dir(
-        &self,
-        label: &str,
-        source_dir: &Path,
-    ) -> Result<UploadVersionReceipt, EngineError> {
-        let (client, bearer) = {
-            let ctrl = self.control.lock();
-            let tok = ctrl
-                .session
-                .as_ref()
-                .map(|s| s.access_token.clone())
-                .ok_or(EngineError::Cloud(CloudError::IdentityRequired))?;
-            (ctrl.api_client.clone(), tok)
-        };
-        Ok(client.auto_upload_and_submit_dir(&bearer, label, source_dir)?)
+        verify_still_deliverable()?;
+        Ok(plan.response(&sha, clean_path, total, false, body))
     }
 }

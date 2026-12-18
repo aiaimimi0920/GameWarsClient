@@ -1,4 +1,5 @@
 //! `GameWarsEngine` 控制面：状态机协调、单局启动票据签发、OAuth2 单次事务核验与本地样本导入。
+mod prewarm;
 
 use crate::auth::{
     csprng_hex_nonce, verify_oauth_callback_url, AuthSession, PendingOAuthTransaction,
@@ -8,18 +9,18 @@ use crate::auth_loopback::{open_system_browser, LoopbackOAuthListener};
 use crate::cloud::{CloudError, FeedFetchOutcome, GameWarsCloudClient};
 pub use crate::engine_io::{parse_single_http_range, VfsResponse};
 use crate::feed::{
-    ClipKindTag, FeedCatalogEntry, FeedClipCard, FeedGameItem, FeedSnapshot, SwipeFeedMachine,
+    FeedCatalogEntry, FeedClipCard, FeedGameItem, FeedSnapshot, SwipeFeedMachine,
 };
 use crate::manifest::{is_valid_object_id, pack_game_directory};
 use crate::saves::{derive_save_namespace, AccountSaveStore};
-use crate::scheduler::{IoJob, IoPriority, SchedulerPermit, ZeroStutterScheduler};
+use crate::scheduler::ZeroStutterScheduler;
 use crate::storage::{CacheStats, DiskStorageManager, StorageError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -52,6 +53,8 @@ pub enum EngineError {
     Cloud(#[from] CloudError),
     #[error("文件未找到: {0}")]
     NotFound(String),
+    #[error("未授权的游戏版本: {0}")]
+    UnauthorizedPublication(String),
     #[error("游戏版本已下架撤销: {0}")]
     PublicationRevoked(String),
     #[error("游戏单局会话或所属身份已失效: {0}")]
@@ -94,6 +97,8 @@ pub struct GameWarsEngine {
     pub(crate) control: Arc<Mutex<ControlState>>,
     pub(crate) inflight_fetches: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>,
     pub(crate) play_io_circuit_breaker: Arc<AtomicBool>,
+    // 在控制锁内、变更可交付性之前递增；读者仅在发生竞争时才回锁判别具体原因。
+    pub(crate) delivery_epoch: Arc<AtomicU64>,
 }
 
 impl GameWarsEngine {
@@ -132,6 +137,7 @@ impl GameWarsEngine {
             })),
             inflight_fetches: Arc::new(Mutex::new(BTreeMap::new())),
             play_io_circuit_breaker: Arc::new(AtomicBool::new(false)),
+            delivery_epoch: Arc::new(AtomicU64::new(1)),
         })
     }
 
@@ -170,6 +176,7 @@ impl GameWarsEngine {
         let next_client = GameWarsCloudClient::try_new(&origin)?;
         let mut ctrl = self.control.lock();
         if ctrl.api_client.origin() != next_client.origin() {
+            self.delivery_epoch.fetch_add(1, Ordering::Release);
             ctrl.api_client = next_client;
             ctrl.auth_generation += 1;
             ctrl.next_oauth_attempt += 1;
@@ -234,6 +241,7 @@ impl GameWarsEngine {
                 "OAUTH_ATTEMPT_SUPERSEDED".into(),
             ));
         }
+        self.delivery_epoch.fetch_add(1, Ordering::Release);
         self.unwind_active_play_locked(&mut ctrl);
         ctrl.auth_generation += 1;
         let gen = ctrl.auth_generation;
@@ -309,6 +317,7 @@ impl GameWarsEngine {
                 "AUTH_ATTEMPT_SUPERSEDED".into(),
             ));
         }
+        self.delivery_epoch.fetch_add(1, Ordering::Release);
         self.unwind_active_play_locked(&mut ctrl);
         ctrl.auth_generation += 1;
         let gen = ctrl.auth_generation;
@@ -483,82 +492,6 @@ impl GameWarsEngine {
         ctrl.feed.snapshot()
     }
 
-    pub(crate) fn enqueue_current_card_prewarm_locked(&self, ctrl: &mut ControlState) {
-        let mut sched = self.scheduler.lock();
-        if sched.is_play_mode_locked() {
-            return;
-        }
-        let gen = sched.bump_background_generation();
-        let (Some(item), Some(clip)) = (ctrl.feed.current_game(), ctrl.feed.current_clip()) else {
-            return;
-        };
-        let paths = item.boot_files.iter().chain([&item.entry_path]);
-        let extras = clip.preset_path.iter().chain(&clip.preload_files);
-        let mut seen = BTreeSet::new();
-        for p in paths.chain(extras.filter(|_| clip.kind == ClipKindTag::ClimaxSlice)) {
-            if !seen.insert(p) {
-                continue;
-            }
-            sched.enqueue(IoJob {
-                id: ctrl.next_job_id,
-                generation: gen,
-                priority: IoPriority::P1CurrentCardPrewarm,
-                key: format!("{}:{p}", item.publication_id),
-                bytes: 0,
-            });
-            ctrl.next_job_id += 1;
-        }
-    }
-
-    pub fn prewarm_step(&self, max_files: usize) -> usize {
-        if self.is_play_io_locked() {
-            return 0;
-        }
-        let mut jobs = Vec::new();
-        {
-            let mut sched = self.scheduler.lock();
-            if sched.is_play_mode_locked() {
-                return 0;
-            }
-            for _ in 0..max_files {
-                if let Some(job) = sched.poll_next() {
-                    let permit = SchedulerPermit::wrap(self.scheduler.clone(), job.priority);
-                    jobs.push((job, permit));
-                } else {
-                    break;
-                }
-            }
-        }
-        let mut warmed = 0usize;
-        for (job, _permit) in jobs {
-            let stale = {
-                let sched = self.scheduler.lock();
-                sched.is_play_mode_locked() || job.generation != sched.background_generation()
-            };
-            if self.is_play_io_locked() || stale {
-                break;
-            }
-            if let Some((pub_id, rel_path)) = job.key.split_once(':') {
-                // 预热只需保证块已落盘；命中时仅查元数据，不能读出整块再立即丢弃。
-                let cached_sha = {
-                    let ctrl = self.control.lock();
-                    if ctrl.revoked_publications.contains(pub_id) {
-                        continue;
-                    }
-                    ctrl.manifests
-                        .get(pub_id)
-                        .and_then(|m| m.files.get(rel_path))
-                        .map(|(sha, _)| sha.clone())
-                };
-                let cached = cached_sha.is_some_and(|sha| self.storage.has_blob(&sha));
-                if cached || self.vfs_prewarm_only(pub_id, rel_path).is_ok() {
-                    warmed += 1;
-                }
-            }
-        }
-        warmed
-    }
-
     fn resume_card_io(&self, ctrl: &mut ControlState) {
         self.unlock_feed_io();
         self.enqueue_current_card_prewarm_locked(ctrl);
@@ -672,6 +605,7 @@ impl GameWarsEngine {
         ctrl: &mut ControlState,
         publication_id: &str,
     ) -> FeedSnapshot {
+        self.delivery_epoch.fetch_add(1, Ordering::Release);
         ctrl.revoked_publications.insert(publication_id.to_string());
         ctrl.local_publications.remove(publication_id);
         ctrl.manifests.remove(publication_id);

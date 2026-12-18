@@ -82,6 +82,36 @@ pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeVfsRe
     })
 }
 
+/// 单次返回完整响应头（200/206 与归一化 Content-Range）及上限 256 KiB 的首窗正文，消除显式 Range 的双重 JNI 探测。
+#[no_mangle]
+pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeVfsOpenFirstWindow<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    handle: jlong,
+    publication_id: JString<'a>,
+    rel_path: JString<'a>,
+    range_header: JString<'a>,
+) -> JByteArray<'a> {
+    guard_ffi(JByteArray::default(), || {
+        let response = match (
+            lookup_engine(handle),
+            jstr(&mut env, &publication_id),
+            jstr(&mut env, &rel_path),
+            jstr(&mut env, &range_header),
+        ) {
+            (None, ..) => error_response(503, 0),
+            (Some(engine), Some(id), Some(path), Some(range)) => {
+                let range_opt = (!range.trim().is_empty()).then_some(range.as_str());
+                engine
+                    .vfs_resolve_first_window(&id, &path, range_opt)
+                    .unwrap_or_else(map_error)
+            }
+            _ => error_response(400, 0),
+        };
+        frame(&env, &response).unwrap_or_default()
+    })
+}
+
 /// 续读只覆盖首窗数组的前 length 字节。长度、资源身份或 Range 变化均不得交付。
 #[no_mangle]
 pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeVfsReadWindow(
