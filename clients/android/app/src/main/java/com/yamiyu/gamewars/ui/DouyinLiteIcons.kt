@@ -9,11 +9,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -133,26 +134,33 @@ internal fun ShareArrowIcon(modifier: Modifier = Modifier.size(30.dp), tint: Col
     }
 }
 
+private val DiscOuterBrush = Brush.radialGradient(
+    colors = listOf(Color(0xFF343846), Color(0xFF14161D), Color(0xFF2A2E3B)),
+)
+private val DiscInnerBrush = Brush.linearGradient(listOf(TikTokRose, TikTokCyan))
+
 @Composable
 internal fun SpinningGameDisc(title: String, isSpinning: Boolean, modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "disc")
-    val angle by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(durationMillis = 7200, easing = LinearEasing)),
-        label = "discAngle",
-    )
+    // 仅在 isSpinning 为真时驱动动画，并把旋转推迟到 graphicsLayer 绘制阶段，实现 0 重组/秒且暂停后 0 Choreographer 唤醒。
+    val angle = remember { Animatable(0f) }
+    LaunchedEffect(isSpinning) {
+        if (isSpinning) {
+            angle.snapTo(angle.value % 360f)
+            angle.animateTo(
+                targetValue = angle.value + 360f,
+                animationSpec = infiniteRepeatable(tween(durationMillis = 7200, easing = LinearEasing)),
+            )
+        } else {
+            angle.stop()
+        }
+    }
     val glyph = title.trim().firstOrNull()?.toString() ?: "T"
     Box(
         modifier = modifier
             .size(40.dp)
-            .rotate(if (isSpinning) angle else 0f)
+            .graphicsLayer { rotationZ = angle.value }
             .clip(CircleShape)
-            .background(
-                Brush.radialGradient(
-                    colors = listOf(Color(0xFF343846), Color(0xFF14161D), Color(0xFF2A2E3B)),
-                ),
-            )
+            .background(DiscOuterBrush)
             .border(1.5.dp, Color(0x55FFFFFF), CircleShape),
         contentAlignment = Alignment.Center,
     ) {
@@ -160,7 +168,7 @@ internal fun SpinningGameDisc(title: String, isSpinning: Boolean, modifier: Modi
             modifier = Modifier
                 .size(22.dp)
                 .clip(CircleShape)
-                .background(Brush.linearGradient(listOf(TikTokRose, TikTokCyan))),
+                .background(DiscInnerBrush),
             contentAlignment = Alignment.Center,
         ) {
             Text(glyph, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)

@@ -57,6 +57,7 @@ class GameWarsAndroidViewModel(app: Application) : AndroidViewModel(app) {
     val selectedTab: StateFlow<Int> = _selectedTab
 
     private var bootWatchdogJob: Job? = null
+    private var prewarmJob: Job? = null
     internal fun socialClient(authGeneration: Long) = AndroidSocialClient(handleRef.get(), authGeneration)
     private val feedSocial = AndroidFeedSocial(viewModelScope, _uiState, ::socialClient) {
         Toast.makeText(app, it, Toast.LENGTH_SHORT).show()
@@ -96,10 +97,35 @@ class GameWarsAndroidViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectTab(index: Int) {
         _selectedTab.value = index
-        if (index != 0 && _uiState.value.isPlaying) {
-            webPool.sendLifecycle("pause")
-        } else if (index == 0 && _uiState.value.isPlaying) {
-            webPool.sendLifecycle("resume")
+        if (index != 0) {
+            prewarmJob?.cancel()
+            prewarmJob = null
+            if (_uiState.value.isPlaying) {
+                webPool.sendLifecycle("pause")
+            }
+        } else {
+            if (_uiState.value.isPlaying) {
+                webPool.sendLifecycle("resume")
+            } else {
+                scheduleCurrentCardPrewarm()
+            }
+        }
+    }
+
+    private fun scheduleCurrentCardPrewarm() {
+        prewarmJob?.cancel()
+        val h = handleRef.get()
+        if (h <= 0L || _uiState.value.isPlaying || _selectedTab.value != 0 || !_uiState.value.canPlay) {
+            prewarmJob = null
+            return
+        }
+        prewarmJob = viewModelScope.launch(Dispatchers.IO) {
+            // 信息流卡片停留期间排空全部 P1 首跳预热队列（含 presetPath 与 preloadFiles）；进入开玩态或切卡自动取消。
+            for (round in 0 until 8) {
+                if (_uiState.value.isPlaying || _selectedTab.value != 0) break
+                val warmed = GameWarsCoreJni.nativePrewarmStep(h, 8)
+                if (warmed <= 0) break
+            }
         }
     }
 
@@ -286,6 +312,12 @@ class GameWarsAndroidViewModel(app: Application) : AndroidViewModel(app) {
             banner = bannerOverride ?: _uiState.value.banner,
         )
         if (socialChanged) refreshSocial()
+        if (nowPlaying) {
+            prewarmJob?.cancel()
+            prewarmJob = null
+        } else if (_selectedTab.value == 0 && pubId.isNotEmpty()) {
+            scheduleCurrentCardPrewarm()
+        }
     }
 
     fun syncRemoteFeed() {
@@ -358,6 +390,8 @@ class GameWarsAndroidViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         bootWatchdogJob?.cancel()
+        prewarmJob?.cancel()
+        prewarmJob = null
         val raw = GameWarsCoreJni.nativeEnterPlayJson(h, fullCampaign)
         val envelope = runCatching { JSONObject(raw) }.getOrNull()
         val snap = envelope?.takeIf { it.optBoolean("ok") }?.optJSONObject("result")
@@ -496,6 +530,7 @@ class GameWarsAndroidViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         bootWatchdogJob?.cancel()
+        prewarmJob?.cancel()
         val oldHandle = handleRef.getAndSet(0L)
         webPool.destroy()
         if (oldHandle > 0L) {

@@ -4,12 +4,12 @@ use crate::registry::{
     claim_cstring_ptr, claim_vfs_ptr, get_engine, guard_ffi, register_engine, track_cstring_ptr,
     track_vfs_ptr, unregister_engine,
 };
+use gamewars_core::engine::{EngineError, GameWarsEngine};
 use serde::Serialize;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
 use std::ptr;
-use gamewars_core::engine::{EngineError, GameWarsEngine};
 
 #[repr(C)]
 pub struct GameWarsEngineHandle {
@@ -62,8 +62,25 @@ unsafe fn opt_cstr<'a>(ptr: *const c_char) -> Option<&'a str> {
     CStr::from_ptr(ptr).to_str().ok()
 }
 
+#[derive(Serialize)]
+struct FfiOk<'a, T: Serialize> {
+    ok: bool,
+    result: &'a T,
+}
+
+#[derive(Serialize)]
+struct FfiErr<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
 fn into_c_string(s: String) -> *mut c_char {
-    let raw = CString::new(s.replace('\0', ""))
+    let clean = if s.as_bytes().contains(&0) {
+        s.replace('\0', "")
+    } else {
+        s
+    };
+    let raw = CString::new(clean)
         .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
         .into_raw();
     track_cstring_ptr(raw as usize);
@@ -71,13 +88,22 @@ fn into_c_string(s: String) -> *mut c_char {
 }
 
 fn json_ok<T: Serialize>(value: &T) -> *mut c_char {
-    let body = serde_json::json!({ "ok": true, "result": value });
-    into_c_string(body.to_string())
+    let encoded = serde_json::to_string(&FfiOk {
+        ok: true,
+        result: value,
+    })
+    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"SERIALIZE_FAILED\"}".into());
+    into_c_string(encoded)
 }
 
 fn json_err(msg: impl ToString) -> *mut c_char {
-    let body = serde_json::json!({ "ok": false, "error": msg.to_string() });
-    into_c_string(body.to_string())
+    let text = msg.to_string();
+    let encoded = serde_json::to_string(&FfiErr {
+        ok: false,
+        error: &text,
+    })
+    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"SERIALIZE_FAILED\"}".into());
+    into_c_string(encoded)
 }
 
 #[no_mangle]
@@ -119,6 +145,19 @@ pub unsafe extern "C" fn gamewars_string_free(ptr: *mut c_char) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn gamewars_vfs_data_free(
+    data_ptr: *mut u8,
+    data_len: usize,
+    opaque_cap: usize,
+) {
+    guard_ffi((), || {
+        if !data_ptr.is_null() && opaque_cap > 0 && claim_vfs_ptr(data_ptr as usize) {
+            drop(Vec::from_raw_parts(data_ptr, data_len, opaque_cap));
+        }
+    });
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn gamewars_vfs_buffer_free(buf: GameWarsVfsBuffer) {
     guard_ffi((), || {
         if !buf.data_ptr.is_null() && buf._opaque_cap > 0 && claim_vfs_ptr(buf.data_ptr as usize) {
@@ -141,7 +180,9 @@ pub unsafe extern "C" fn gamewars_vfs_buffer_free(buf: GameWarsVfsBuffer) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gamewars_engine_status_json(handle: *const GameWarsEngineHandle) -> *mut c_char {
+pub unsafe extern "C" fn gamewars_engine_status_json(
+    handle: *const GameWarsEngineHandle,
+) -> *mut c_char {
     guard_ffi(ptr::null_mut(), || {
         let Some(engine) = get_engine(handle_to_id(handle)) else {
             return json_err("INVALID_OR_CLOSED_HANDLE");
@@ -448,6 +489,40 @@ pub unsafe extern "C" fn gamewars_engine_load_session_slot_json(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn gamewars_engine_load_session_slot_bootstrap_json(
+    handle: *const GameWarsEngineHandle,
+    session_id: *const c_char,
+    slot: *const c_char,
+) -> *mut c_char {
+    guard_ffi(ptr::null_mut(), || {
+        let Some(engine) = get_engine(handle_to_id(handle)) else {
+            return json_err("INVALID_OR_CLOSED_HANDLE");
+        };
+        let (Some(sid), Some(sl)) = (opt_cstr(session_id), opt_cstr(slot)) else {
+            return json_err("INVALID_ARGUMENTS");
+        };
+        match engine.load_session_slot_bootstrap(sid, sl) {
+            Ok(rec) => json_ok(&rec),
+            Err(e) => json_err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gamewars_engine_prewarm_step(
+    handle: *const GameWarsEngineHandle,
+    max_files: u32,
+) -> i32 {
+    guard_ffi(-1, || {
+        let Some(engine) = get_engine(handle_to_id(handle)) else {
+            return -1;
+        };
+        let count = (max_files as usize).clamp(1, 32);
+        engine.prewarm_parallel(count, 4) as i32
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn gamewars_engine_delete_slot_json(
     handle: *const GameWarsEngineHandle,
     game_id: *const c_char,
@@ -650,7 +725,9 @@ pub unsafe extern "C" fn gamewars_engine_vfs_resolve_conditional(
                         Some(format!("bytes */{total_size}")),
                     )
                 }
-                Err(EngineError::PublicationRevoked(_)) => GameWarsVfsBuffer::status_only(410, 0, None),
+                Err(EngineError::PublicationRevoked(_)) => {
+                    GameWarsVfsBuffer::status_only(410, 0, None)
+                }
                 Err(EngineError::NotFound(_)) => GameWarsVfsBuffer::status_only(404, 0, None),
                 Err(EngineError::InvalidInput(_)) => GameWarsVfsBuffer::status_only(400, 0, None),
                 Err(_) => GameWarsVfsBuffer::status_only(502, 0, None),

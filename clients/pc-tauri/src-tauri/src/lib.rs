@@ -2,11 +2,11 @@ pub mod commands;
 pub mod protocol;
 
 use commands::DesktopAppState;
+use gamewars_core::engine::GameWarsEngine;
+use gamewars_core::storage::DESKTOP_DEFAULT_CACHE_QUOTA_BYTES;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::Manager;
-use gamewars_core::engine::GameWarsEngine;
-use gamewars_core::storage::DESKTOP_DEFAULT_CACHE_QUOTA_BYTES;
 
 fn resolve_data_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("GAMEWARS_DATA_DIR") {
@@ -45,10 +45,7 @@ fn seed_bundled_samples(engine: &GameWarsEngine, resource_dir: Option<PathBuf>) 
             let (sky_res, neon_res) = std::thread::scope(|s| {
                 let sky_handle = s.spawn(|| engine.import_local_sample_dir(&sky));
                 let neon_opt = has_neon.then(|| s.spawn(|| engine.import_local_sample_dir(&neon)));
-                (
-                    sky_handle.join().ok(),
-                    neon_opt.and_then(|h| h.join().ok()),
-                )
+                (sky_handle.join().ok(), neon_opt.and_then(|h| h.join().ok()))
             });
             let mut errors = Vec::new();
             if let Some(Err(e)) = sky_res {
@@ -94,14 +91,17 @@ pub fn run() {
             }
             Ok(())
         })
-        .register_asynchronous_uri_scheme_protocol("gamewars-game", move |_ctx, request, responder| {
-            let eng = protocol_engine.clone();
-            // 使用有界 Tokio blocking 池代替每请求无界裸线程创建
-            tauri::async_runtime::spawn_blocking(move || {
-                let response = protocol::build_vfs_http_response(&eng, request);
-                responder.respond(response);
-            });
-        })
+        .register_asynchronous_uri_scheme_protocol(
+            "gamewars-game",
+            move |_ctx, request, responder| {
+                let eng = protocol_engine.clone();
+                // 使用有界 Tokio blocking 池代替每请求无界裸线程创建
+                tauri::async_runtime::spawn_blocking(move || {
+                    let response = protocol::build_vfs_http_response(&eng, request);
+                    responder.respond(response);
+                });
+            },
+        )
         .invoke_handler(tauri::generate_handler![
             commands::gamewars_get_status,
             commands::gamewars_take_startup_notice,

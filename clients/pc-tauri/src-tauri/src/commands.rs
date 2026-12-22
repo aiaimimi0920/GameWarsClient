@@ -2,16 +2,16 @@
 //! - 双重校验调用方 WebView URL 来源仅限主壳 `tauri.localhost`（拒绝任何 `gamewars-game` 源）；
 //! - 所有磁盘打包、回源同步与网络 I/O 统一卸载至 `spawn_blocking`，保证主壳 UI 与 VFS 零抢占。
 
-use serde::Serialize;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use tauri::{State, Webview, WebviewWindow};
 use gamewars_core::cloud::UploadVersionReceipt;
 use gamewars_core::engine::{EngineStatusSnapshot, GameWarsEngine};
 use gamewars_core::feed::{FeedSnapshot, StageState};
 use gamewars_core::manifest::{pack_game_directory, PackedGameBundle};
 use gamewars_core::social::SocialRequest;
 use gamewars_core::storage::SaveSlotRecord;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use tauri::{State, Webview, WebviewWindow};
 
 pub struct DesktopAppState {
     pub engine: GameWarsEngine,
@@ -198,7 +198,8 @@ pub async fn gamewars_prewarm_step(
 ) -> Result<usize, String> {
     ensure_main_shell_caller(&webview)?;
     let engine = state.engine.clone();
-    run_blocking(move || Ok(engine.prewarm_step(4))).await
+    // 4 路有界并发排空当前卡片全部首跳预热文件（含 presetPath 与 preloadFiles），不再截断在 4 个文件。
+    run_blocking(move || Ok(engine.prewarm_parallel(32, 4))).await
 }
 
 #[tauri::command]
@@ -225,13 +226,17 @@ pub async fn gamewars_load_session_slot(
     state: State<'_, DesktopAppState>,
     session_id: String,
     slot: String,
+    bootstrap_only: Option<bool>,
 ) -> Result<Option<SaveSlotRecord>, String> {
     ensure_main_shell_caller(&webview)?;
     let engine = state.engine.clone();
     run_blocking(move || {
-        engine
-            .load_session_slot(&session_id, &slot)
-            .map_err(|e| e.to_string())
+        if bootstrap_only.unwrap_or(false) {
+            engine.load_session_slot_bootstrap(&session_id, &slot)
+        } else {
+            engine.load_session_slot(&session_id, &slot)
+        }
+        .map_err(|e| e.to_string())
     })
     .await
 }
@@ -244,12 +249,7 @@ pub async fn gamewars_list_saves(
 ) -> Result<Vec<SaveSlotRecord>, String> {
     ensure_main_shell_caller(&webview)?;
     let engine = state.engine.clone();
-    run_blocking(move || {
-        engine
-            .list_local_saves(&game_id)
-            .map_err(|e| e.to_string())
-    })
-    .await
+    run_blocking(move || engine.list_local_saves(&game_id).map_err(|e| e.to_string())).await
 }
 
 #[tauri::command]
@@ -482,14 +482,9 @@ pub async fn gamewars_auto_upload_dir(
 }
 
 #[tauri::command]
-pub fn gamewars_toggle_fullscreen(
-    webview: Webview,
-    window: WebviewWindow,
-) -> Result<bool, String> {
+pub fn gamewars_toggle_fullscreen(webview: Webview, window: WebviewWindow) -> Result<bool, String> {
     ensure_main_shell_caller(&webview)?;
     let current = window.is_fullscreen().map_err(|e| e.to_string())?;
-    window
-        .set_fullscreen(!current)
-        .map_err(|e| e.to_string())?;
+    window.set_fullscreen(!current).map_err(|e| e.to_string())?;
     Ok(!current)
 }

@@ -4,12 +4,12 @@
 //! - `nativeVfsResolveFramed` 单帧封装状态码（200/206/400/404/410/416/502）、完整响应头 JSON 与原始字节体，零 Base64 膨胀、零元数据丢失。
 
 use crate::registry::{get_engine, guard_ffi, register_engine, unregister_engine};
+use gamewars_core::engine::GameWarsEngine;
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::JNIEnv;
 use serde::Serialize;
 use std::path::Path;
-use gamewars_core::engine::GameWarsEngine;
 
 mod vfs;
 pub use vfs::*;
@@ -21,11 +21,27 @@ fn jstr(env: &mut JNIEnv, input: &JString) -> Option<String> {
     env.get_string(input).ok().map(|s| s.into())
 }
 
+#[derive(Serialize)]
+struct FfiOk<'a, T: Serialize> {
+    ok: bool,
+    result: &'a T,
+}
+
+#[derive(Serialize)]
+struct FfiErr<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
 fn jout_ok<'local, T: Serialize>(env: &mut JNIEnv<'local>, val: &T) -> JString<'local> {
     if env.exception_check().unwrap_or(true) {
         return JString::default();
     }
-    let payload = serde_json::json!({ "ok": true, "result": val }).to_string();
+    let payload = serde_json::to_string(&FfiOk {
+        ok: true,
+        result: val,
+    })
+    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"SERIALIZE_FAILED\"}".into());
     env.new_string(payload)
         .unwrap_or_else(|_| JString::default())
 }
@@ -34,7 +50,12 @@ fn jout_err<'local>(env: &mut JNIEnv<'local>, err: impl ToString) -> JString<'lo
     if env.exception_check().unwrap_or(true) {
         return JString::default();
     }
-    let payload = serde_json::json!({ "ok": false, "error": err.to_string() }).to_string();
+    let text = err.to_string();
+    let payload = serde_json::to_string(&FfiErr {
+        ok: false,
+        error: &text,
+    })
+    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"SERIALIZE_FAILED\"}".into());
     env.new_string(payload)
         .unwrap_or_else(|_| JString::default())
 }
@@ -145,7 +166,9 @@ pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeSyncF
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeImportSampleJson<'local>(
+pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeImportSampleJson<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -399,7 +422,49 @@ pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeLoadS
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeDeleteSlotJson<'local>(
+pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeLoadSessionSlotBootstrapJson<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    session_id: JString<'local>,
+    slot: JString<'local>,
+) -> JString<'local> {
+    guard_ffi(JString::default(), || {
+        let Some(engine) = lookup_engine(handle) else {
+            return jout_err(&mut env, "INVALID_OR_CLOSED_HANDLE");
+        };
+        let (Some(sid), Some(sl)) = (jstr(&mut env, &session_id), jstr(&mut env, &slot)) else {
+            return jout_err(&mut env, "INVALID_ARGS");
+        };
+        match engine.load_session_slot_bootstrap(&sid, &sl) {
+            Ok(rec) => jout_ok(&mut env, &rec),
+            Err(e) => jout_err(&mut env, e),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativePrewarmStep(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    max_files: jint,
+) -> jint {
+    guard_ffi(-1, || {
+        let Some(engine) = lookup_engine(handle) else {
+            return -1;
+        };
+        let count = (max_files.max(1) as usize).min(32);
+        engine.prewarm_parallel(count, 4) as jint
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeDeleteSlotJson<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -493,7 +558,9 @@ pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativePkceS
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeCompleteOAuthJson<'local>(
+pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeCompleteOAuthJson<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,

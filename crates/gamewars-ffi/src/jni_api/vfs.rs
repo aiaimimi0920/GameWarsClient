@@ -1,8 +1,8 @@
 use super::{guard_ffi, jstr, lookup_engine};
+use gamewars_core::engine::{EngineError, VfsResponse};
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jbyte, jint, jlong};
 use jni::JNIEnv;
-use gamewars_core::engine::{EngineError, VfsResponse};
 
 fn error_response(status: u16, total_size: u64) -> VfsResponse {
     VfsResponse {
@@ -82,9 +82,11 @@ pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeVfsRe
     })
 }
 
-/// 单次返回完整响应头（200/206 与归一化 Content-Range）及上限 256 KiB 的首窗正文，消除显式 Range 的双重 JNI 探测。
+/// 单次返回完整响应头（200/206/304 与归一化 Content-Range）及上限 256 KiB 的首窗正文，消除显式 Range 的双重 JNI 探测。
 #[no_mangle]
-pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeVfsOpenFirstWindow<'a>(
+pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeVfsOpenFirstWindow<
+    'a,
+>(
     mut env: JNIEnv<'a>,
     _class: JClass<'a>,
     handle: jlong,
@@ -104,6 +106,41 @@ pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeVfsOp
                 let range_opt = (!range.trim().is_empty()).then_some(range.as_str());
                 engine
                     .vfs_resolve_first_window(&id, &path, range_opt)
+                    .unwrap_or_else(map_error)
+            }
+            _ => error_response(400, 0),
+        };
+        frame(&env, &response).unwrap_or_default()
+    })
+}
+
+/// 带 `If-None-Match` 条件协商的首窗读取：命中 304 时零磁盘载荷读取、零拷贝直接返回。
+#[no_mangle]
+pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeVfsOpenFirstWindowConditional<
+    'a,
+>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    handle: jlong,
+    publication_id: JString<'a>,
+    rel_path: JString<'a>,
+    range_header: JString<'a>,
+    if_none_match: JString<'a>,
+) -> JByteArray<'a> {
+    guard_ffi(JByteArray::default(), || {
+        let response = match (
+            lookup_engine(handle),
+            jstr(&mut env, &publication_id),
+            jstr(&mut env, &rel_path),
+            jstr(&mut env, &range_header),
+            jstr(&mut env, &if_none_match),
+        ) {
+            (None, ..) => error_response(503, 0),
+            (Some(engine), Some(id), Some(path), Some(range), Some(inm)) => {
+                let range_opt = (!range.trim().is_empty()).then_some(range.as_str());
+                let inm_opt = (!inm.trim().is_empty()).then_some(inm.as_str());
+                engine
+                    .vfs_resolve_first_window_conditional(&id, &path, range_opt, inm_opt)
                     .unwrap_or_else(map_error)
             }
             _ => error_response(400, 0),

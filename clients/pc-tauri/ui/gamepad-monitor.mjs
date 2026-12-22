@@ -1,13 +1,16 @@
-// 无手柄、隐藏窗口或离开首页时不保留逐帧任务；连接事件负责重新唤醒。
+// 无手柄、隐藏窗口或离开首页时不保留逐帧任务；开玩态降频轮询退出组合键，避免与游戏 WebGL 竞争主线程 rAF。
 export function createGamepadMonitor({
   onGamepad,
   onConnectionChange,
   isEnabled,
+  isLowFrequency = () => false,
+  lowFrequencyMs = 140,
   win = window,
   doc = document,
   nav = navigator,
 }) {
   let frame = null;
+  let timer = null;
   let connection = null;
   let disposed = false;
 
@@ -26,37 +29,54 @@ export function createGamepadMonitor({
     }
   }
 
-  function cancelFrame() {
+  function cancelScheduled() {
     if (frame !== null) win.cancelAnimationFrame(frame);
     frame = null;
+    if (timer !== null) (win.clearTimeout || clearTimeout)(timer);
+    timer = null;
   }
 
   function canPoll() {
     return !disposed && !doc.hidden && isEnabled();
   }
 
+  function scheduleNext() {
+    if (!canPoll() || frame !== null || timer !== null) return;
+    if (isLowFrequency()) {
+      const setT = win.setTimeout || setTimeout;
+      timer = setT(() => {
+        timer = null;
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        tick(now);
+      }, lowFrequencyMs);
+    } else {
+      frame = win.requestAnimationFrame(tick);
+    }
+  }
+
   function tick(now) {
     frame = null;
+    timer = null;
     if (!canPoll()) return;
     const pad = firstPad();
     updateConnection(pad);
     if (!pad) return;
     onGamepad(pad, now);
     // 回调可能切换 Tab 或销毁监视器，不能在回调之后重新留下后台任务。
-    if (canPoll() && frame === null) frame = win.requestAnimationFrame(tick);
+    scheduleNext();
   }
 
   function refresh() {
-    cancelFrame();
+    cancelScheduled();
     if (disposed) return;
     const pad = firstPad();
     updateConnection(pad);
-    if (pad && canPoll()) frame = win.requestAnimationFrame(tick);
+    if (pad) scheduleNext();
   }
 
   function dispose() {
     disposed = true;
-    cancelFrame();
+    cancelScheduled();
     win.removeEventListener("gamepadconnected", refresh);
     win.removeEventListener("gamepaddisconnected", refresh);
     doc.removeEventListener("visibilitychange", refresh);

@@ -3,9 +3,9 @@
 //! - `HEAD` 走元数据零载荷路径；越界 Range 精确返回 `416` + `Content-Range: bytes */N`；已下架返回 `410`；
 //! - HTML 游戏文档附带专用严格 `Content-Security-Policy`，与主壳 `tauri.localhost` 彻底隔离。
 
-use percent_encoding::percent_decode_str;
 use gamewars_core::engine::{EngineError, GameWarsEngine};
 use gamewars_core::manifest::{is_safe_relative_path, is_valid_object_id};
+use percent_encoding::percent_decode_str;
 
 const GAME_HTML_CSP: &str = "default-src 'none'; script-src 'self' http://gamewars-game.localhost gamewars-game:; style-src 'self' 'unsafe-inline' http://gamewars-game.localhost gamewars-game:; img-src 'self' data: blob: http://gamewars-game.localhost gamewars-game:; media-src 'self' blob: http://gamewars-game.localhost gamewars-game:; connect-src 'self' http://gamewars-game.localhost gamewars-game:; font-src 'self' data: http://gamewars-game.localhost gamewars-game:; base-uri 'none'; form-action 'none'; frame-ancestors tauri: http://tauri.localhost https://tauri.localhost";
 
@@ -14,15 +14,16 @@ pub fn parse_gamewars_game_uri(uri: &http::Uri) -> Option<(String, String)> {
     let raw_path = percent_decode_str(uri.path()).decode_utf8().ok()?;
     let trimmed = raw_path.trim_start_matches('/');
 
-    let (pub_id, rel_path) = if !host.is_empty() && host != "localhost" && host != "gamewars-game.localhost" {
-        if trimmed.is_empty() {
-            return None;
-        }
-        (host.to_string(), trimmed.to_string())
-    } else {
-        let (p, r) = trimmed.split_once('/')?;
-        (p.to_string(), r.to_string())
-    };
+    let (pub_id, rel_path) =
+        if !host.is_empty() && host != "localhost" && host != "gamewars-game.localhost" {
+            if trimmed.is_empty() {
+                return None;
+            }
+            (host.to_string(), trimmed.to_string())
+        } else {
+            let (p, r) = trimmed.split_once('/')?;
+            (p.to_string(), r.to_string())
+        };
 
     if !is_valid_object_id(&pub_id) || !is_safe_relative_path(&rel_path) {
         return None;
@@ -99,7 +100,11 @@ pub fn build_vfs_http_response(
             .header("Cache-Control", "private, no-cache")
             .header(
                 "X-GameWars-Vfs-Cache",
-                if res.from_disk_cache { "HIT" } else { "MANIFEST" },
+                if res.from_disk_cache {
+                    "HIT"
+                } else {
+                    "MANIFEST"
+                },
             )
             .header("Access-Control-Allow-Origin", "*")
             .body(Vec::new())
@@ -146,9 +151,14 @@ pub fn build_vfs_http_response(
                 builder = builder
                     .header("Content-Security-Policy", GAME_HTML_CSP)
                     .header("Referrer-Policy", "no-referrer")
-                    .header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+                    .header(
+                        "Permissions-Policy",
+                        "camera=(), microphone=(), geolocation=()",
+                    );
             }
-            builder.body(if is_head { Vec::new() } else { res.body }).unwrap()
+            builder
+                .body(if is_head { Vec::new() } else { res.body })
+                .unwrap()
         }
         Err(EngineError::RangeNotSatisfiable { total_size }) => json_error_response(
             416,
@@ -175,24 +185,22 @@ pub fn build_vfs_http_response(
 #[cfg(test)]
 mod tests {
     use super::{build_vfs_http_response, parse_gamewars_game_uri};
+    use gamewars_core::engine::GameWarsEngine;
     use std::path::Path;
     use tempfile::tempdir;
-    use gamewars_core::engine::GameWarsEngine;
 
     #[test]
     fn parses_valid_uris_rejects_traversal_and_enforces_405_416_head_and_csp() {
-        let win_uri: http::Uri =
-            "http://gamewars-game.localhost/local-sky-blade/slices/boss.json"
-                .parse()
-                .unwrap();
+        let win_uri: http::Uri = "http://gamewars-game.localhost/local-sky-blade/slices/boss.json"
+            .parse()
+            .unwrap();
         assert_eq!(
             parse_gamewars_game_uri(&win_uri),
             Some(("local-sky-blade".into(), "slices/boss.json".into()))
         );
-        let bad_uri: http::Uri =
-            "http://gamewars-game.localhost/..%2Fescape/index.html"
-                .parse()
-                .unwrap();
+        let bad_uri: http::Uri = "http://gamewars-game.localhost/..%2Fescape/index.html"
+            .parse()
+            .unwrap();
         assert_eq!(parse_gamewars_game_uri(&bad_uri), None);
 
         let tmp = tempdir().unwrap();
@@ -286,7 +294,12 @@ mod tests {
         assert_eq!(head_res.status(), 200);
         assert!(head_res.body().is_empty());
         assert_eq!(
-            head_res.headers().get("content-length").unwrap().to_str().unwrap(),
+            head_res
+                .headers()
+                .get("content-length")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             full_len.to_string()
         );
 

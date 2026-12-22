@@ -16,3 +16,9 @@
    - 所有文本文件采用 UTF-8 无 BOM；文档与说明使用简体中文。
    - `crates/gamewars-core` 保持跨五端 FFI 友好的纯 Rust 核心实现，修改后须通过 `cargo test --workspace` 与 Node.js SDK/UI 测试。
    - 未经用户明确授权，不擅自提交、推送、发布客户端安装包或修改兄弟仓库。
+
+
+## 本地开发提速
+
+- 按 gamewars-core、FFI、CLI、PC Tauri 或对应 SDK/UI 层定位范围，先复用相关素材/测试结果、批量读取和完成同一功能切片。纯 Rust 核心内循环优先 `cargo test -p gamewars-core` 等实际受影响包；不默认重编全部 Tauri 客户端、重复 1 GiB 样本打包/上传或全平台安装包。保持持久 Cargo 缓存及串行重型构建。
+- 完成切片后仍执行现有 `cargo test --workspace` 与 Node.js SDK/UI 测试，以及影响的真实客户端验证。正式包、跨平台验收、爽点直达和账号隔离门槛不得减少；无行为变化的中间文档或格式调整不重复运行整套门禁。准确说明未做的真实运行验证。

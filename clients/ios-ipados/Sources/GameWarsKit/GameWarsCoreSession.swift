@@ -150,6 +150,23 @@ public final class GameWarsCoreSession: @unchecked Sendable {
         return String(cString: ptr)
     }
 
+    /// 首帧握手专用本地优先读档：零网络阻塞直读本地存档，并在后台 CAS 拉取云端更新。
+    public func loadSessionSlotBootstrapRaw(sessionId: String, slot: String) -> String {
+        let rawPtr = sessionId.withCString { sid in
+            slot.withCString { sl in
+                gamewars_engine_load_session_slot_bootstrap_json(handle, sid, sl)
+            }
+        }
+        guard let ptr = rawPtr else { return "{\"ok\":false}" }
+        defer { gamewars_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    /// 信息流当前卡片后台预热（4 路有界并发，进入开玩态自动熔断）。
+    public func prewarmStep(maxFiles: UInt32 = 8) -> Int {
+        Int(gamewars_engine_prewarm_step(handle, maxFiles))
+    }
+
     public func deleteSessionSlotRaw(sessionId: String, slot: String) -> String {
         let rawPtr = sessionId.withCString { sid in
             slot.withCString { sl in
@@ -180,7 +197,7 @@ public final class GameWarsCoreSession: @unchecked Sendable {
     ) -> GameWarsVfsResolvedAsset {
         let range = rangeHeader ?? ""
         let inm = ifNoneMatch ?? ""
-        let buf = publicationId.withCString { pubPtr in
+        var buf = publicationId.withCString { pubPtr in
             relativePath.withCString { pathPtr in
                 range.withCString { rangePtr in
                     inm.withCString { inmPtr in
@@ -191,16 +208,24 @@ public final class GameWarsCoreSession: @unchecked Sendable {
                 }
             }
         }
-        defer { gamewars_vfs_buffer_free(buf) }
-        let data: Data
-        if let base = buf.data_ptr, buf.data_len > 0 {
-            data = Data(bytes: base, count: buf.data_len)
-        } else {
-            data = Data()
-        }
         let mime = buf.content_type != nil ? String(cString: buf.content_type) : "application/octet-stream"
         let cr = buf.content_range != nil ? String(cString: buf.content_range) : nil
         let etag = buf.etag != nil ? String(cString: buf.etag) : "\"\""
+        // 零拷贝移交 Rust 堆缓冲给 Swift Data：峰值内存减半（32 MiB 块不再出现 64 MiB 双份驻留），释放由安全注册表兜底。
+        let data: Data
+        if let base = buf.data_ptr, buf.data_len > 0, buf._opaque_cap > 0 {
+            let ownedLen = buf.data_len
+            let ownedCap = buf._opaque_cap
+            buf.data_ptr = nil
+            buf.data_len = 0
+            buf._opaque_cap = 0
+            data = Data(bytesNoCopy: base, count: ownedLen, deallocator: .custom { ptr, _ in
+                gamewars_vfs_data_free(ptr.assumingMemoryBound(to: UInt8.self), ownedLen, ownedCap)
+            })
+        } else {
+            data = Data()
+        }
+        gamewars_vfs_buffer_free(buf)
         return GameWarsVfsResolvedAsset(
             status: Int(buf.status),
             contentType: mime,

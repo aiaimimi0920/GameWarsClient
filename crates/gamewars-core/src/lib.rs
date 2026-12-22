@@ -13,21 +13,19 @@ pub mod social;
 pub mod storage;
 
 #[cfg(test)]
+mod cache_workload_tests;
+#[cfg(test)]
 mod catalog_sync_tests;
 #[cfg(test)]
 mod engine_prewarm_tests;
 #[cfg(test)]
 mod vfs_resource_tests;
-#[cfg(test)]
-mod cache_workload_tests;
 
 #[cfg(test)]
 mod tests {
     use super::auth::{verify_oauth_callback_url, PkceChallenge};
     use super::engine::{parse_single_http_range, EngineError, GameWarsEngine};
-    use super::feed::{
-        FeedClipCard, FeedGameItem, LaunchMode, StageState, SwipeFeedMachine,
-    };
+    use super::feed::{FeedClipCard, FeedGameItem, LaunchMode, StageState, SwipeFeedMachine};
     use super::lru::{ContentAddressedCache, StorageError as MemStorageError};
     use super::manifest::{
         inspect_mp4_duration_ms, is_valid_object_id, pack_game_directory, validate_game_bundle,
@@ -79,7 +77,11 @@ mod tests {
             orientation: Orientation::Landscape,
             controls: vec!["touch".into(), "keyboard".into()],
             entry: "index.html".into(),
-            boot_files: vec!["index.html".into(), "gamewars-sdk.js".into(), "game.js".into()],
+            boot_files: vec![
+                "index.html".into(),
+                "gamewars-sdk.js".into(),
+                "game.js".into(),
+            ],
             overview_clip: Some(ClipSpec {
                 title: "全景概览".into(),
                 clip_path: "clips/overview.mp4".into(),
@@ -99,14 +101,54 @@ mod tests {
             }],
         };
         let files = vec![
-            FileEntry { path: "index.html".into(), sha256: sha('1'), size: 2_048, duration_ms: None },
-            FileEntry { path: "gamewars-sdk.js".into(), sha256: sha('2'), size: 4_096, duration_ms: None },
-            FileEntry { path: "game.js".into(), sha256: sha('3'), size: 120_000, duration_ms: None },
-            FileEntry { path: "clips/overview.mp4".into(), sha256: sha('4'), size: 800_000, duration_ms: Some(12_000) },
-            FileEntry { path: "clips/boss-thunder.mp4".into(), sha256: sha('5'), size: 850_000, duration_ms: Some(12_500) },
-            FileEntry { path: "slices/boss-thunder.preset.json".into(), sha256: sha('6'), size: 1_024, duration_ms: None },
-            FileEntry { path: "chunks/arena.bin".into(), sha256: sha('7'), size: 10_000_000, duration_ms: None },
-            FileEntry { path: "chunks/late_campaign.bin".into(), sha256: sha('8'), size: 30_000_000, duration_ms: None },
+            FileEntry {
+                path: "index.html".into(),
+                sha256: sha('1'),
+                size: 2_048,
+                duration_ms: None,
+            },
+            FileEntry {
+                path: "gamewars-sdk.js".into(),
+                sha256: sha('2'),
+                size: 4_096,
+                duration_ms: None,
+            },
+            FileEntry {
+                path: "game.js".into(),
+                sha256: sha('3'),
+                size: 120_000,
+                duration_ms: None,
+            },
+            FileEntry {
+                path: "clips/overview.mp4".into(),
+                sha256: sha('4'),
+                size: 800_000,
+                duration_ms: Some(12_000),
+            },
+            FileEntry {
+                path: "clips/boss-thunder.mp4".into(),
+                sha256: sha('5'),
+                size: 850_000,
+                duration_ms: Some(12_500),
+            },
+            FileEntry {
+                path: "slices/boss-thunder.preset.json".into(),
+                sha256: sha('6'),
+                size: 1_024,
+                duration_ms: None,
+            },
+            FileEntry {
+                path: "chunks/arena.bin".into(),
+                sha256: sha('7'),
+                size: 10_000_000,
+                duration_ms: None,
+            },
+            FileEntry {
+                path: "chunks/late_campaign.bin".into(),
+                sha256: sha('8'),
+                size: 30_000_000,
+                duration_ms: None,
+            },
         ];
         (manifest, files)
     }
@@ -120,7 +162,10 @@ mod tests {
 
         files[6].size = 26_200_000;
         let err = validate_game_bundle(&manifest, &files).unwrap_err();
-        assert!(matches!(err, ManifestError::SlicePreloadBudgetExceeded { .. }));
+        assert!(matches!(
+            err,
+            ManifestError::SlicePreloadBudgetExceeded { .. }
+        ));
 
         let mut bad_slug = manifest.clone();
         bad_slug.slug = "../escape".into();
@@ -211,11 +256,18 @@ mod tests {
         assert!(head_res.total_size > 100);
 
         let partial = engine
-            .vfs_resolve(&card_a.publication_id, "clips/boss-dual-thunder.mp4", Some("bytes=0-15"))
+            .vfs_resolve(
+                &card_a.publication_id,
+                "clips/boss-dual-thunder.mp4",
+                Some("bytes=0-15"),
+            )
             .unwrap();
         assert_eq!(partial.status, 206);
         assert_eq!(partial.body.len(), 16);
-        assert_eq!(parse_single_http_range(Some("bytes=-10"), 100).unwrap(), Some((90, 99)));
+        assert_eq!(
+            parse_single_http_range(Some("bytes=-10"), 100).unwrap(),
+            Some((90, 99))
+        );
         assert!(matches!(
             engine.vfs_resolve(&card_a.publication_id, "index.html", Some("bytes=9999999-")),
             Err(EngineError::RangeNotSatisfiable { .. })
@@ -228,22 +280,46 @@ mod tests {
 
         // 账户存档物理隔离：访客、账号 A、账号 B 三者互不可读对方本地存档
         engine
-            .save_game_slot(&card_a.game_id, "progress", serde_json::json!({ "score": 111 }))
+            .save_game_slot(
+                &card_a.game_id,
+                "progress",
+                serde_json::json!({ "score": 111 }),
+            )
             .unwrap();
-        engine.set_bearer_token("token-alice".into(), false).unwrap();
-        assert!(engine.load_game_slot(&card_a.game_id, "progress").unwrap().is_none());
         engine
-            .save_game_slot(&card_a.game_id, "progress", serde_json::json!({ "score": 9800 }))
+            .set_bearer_token("token-alice".into(), false)
+            .unwrap();
+        assert!(engine
+            .load_game_slot(&card_a.game_id, "progress")
+            .unwrap()
+            .is_none());
+        engine
+            .save_game_slot(
+                &card_a.game_id,
+                "progress",
+                serde_json::json!({ "score": 9800 }),
+            )
             .unwrap();
         engine.set_bearer_token("token-bob".into(), false).unwrap();
-        assert!(engine.load_game_slot(&card_a.game_id, "progress").unwrap().is_none());
+        assert!(engine
+            .load_game_slot(&card_a.game_id, "progress")
+            .unwrap()
+            .is_none());
 
         // 切回 Alice：精准读回 Alice 的 9800 分；进入开玩态生成绑定账户代际的启动票据
-        engine.set_bearer_token("token-alice".into(), false).unwrap();
+        engine
+            .set_bearer_token("token-alice".into(), false)
+            .unwrap();
         let snap = engine.enter_play(false);
         let alice_session = snap.active_ticket.as_ref().unwrap().session_id.clone();
         assert!(engine.is_play_io_locked());
-        assert!(matches!(snap.stage, StageState::Playing { mode: LaunchMode::Slice, .. }));
+        assert!(matches!(
+            snap.stage,
+            StageState::Playing {
+                mode: LaunchMode::Slice,
+                ..
+            }
+        ));
 
         let cleared = engine.clear_evictable_cache().unwrap();
         assert_eq!(cleared, 6);
@@ -260,10 +336,17 @@ mod tests {
         engine.set_bearer_token("token-bob".into(), false).unwrap();
         assert!(!engine.is_play_io_locked());
         assert!(matches!(
-            engine.save_session_slot(&alice_session, "progress", serde_json::json!({ "score": 99999 })),
+            engine.save_session_slot(
+                &alice_session,
+                "progress",
+                serde_json::json!({ "score": 99999 })
+            ),
             Err(EngineError::SessionRevoked(_))
         ));
-        assert!(engine.load_game_slot(&card_a.game_id, "progress").unwrap().is_none());
+        assert!(engine
+            .load_game_slot(&card_a.game_id, "progress")
+            .unwrap()
+            .is_none());
 
         // 紧急下架撤销：即使文件原本已在磁盘缓存中，撤销后也必须立即拒绝访问！
         engine.evict_unlisted_publication(&card_a.publication_id);
@@ -287,9 +370,15 @@ mod tests {
 
         // 错误 state 或裸 token 注入必须拒绝
         assert!(verify_oauth_callback_url("gamewars://oauth/callback?token=evil", &tx).is_err());
-        assert!(verify_oauth_callback_url("gamewars://oauth/callback?code=abc&state=wrong", &tx).is_err());
+        assert!(
+            verify_oauth_callback_url("gamewars://oauth/callback?code=abc&state=wrong", &tx)
+                .is_err()
+        );
         let code = verify_oauth_callback_url(
-            &format!("gamewars://oauth/callback?code=valid_code_123&state={}", pkce.state),
+            &format!(
+                "gamewars://oauth/callback?code=valid_code_123&state={}",
+                pkce.state
+            ),
             &tx,
         )
         .unwrap();

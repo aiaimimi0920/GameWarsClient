@@ -71,6 +71,18 @@ object GameWarsCoreJni {
         slot: String,
     ): String
 
+    /** 首帧握手专用本地优先读档：零网络阻塞返回本地存档，并在后台异步 CAS 拉取云端更新。 */
+    @JvmStatic
+    external fun nativeLoadSessionSlotBootstrapJson(
+        handle: Long,
+        sessionId: String,
+        slot: String,
+    ): String
+
+    /** 信息流当前卡片后台预热（4 路有界并发，进入开玩态自动熔断）。 */
+    @JvmStatic
+    external fun nativePrewarmStep(handle: Long, maxFiles: Int): Int
+
     @JvmStatic
     external fun nativeDeleteSessionSlotJson(
         handle: Long,
@@ -141,6 +153,16 @@ object GameWarsCoreJni {
         publicationId: String,
         relPath: String,
         rangeHeader: String,
+    ): ByteArray?
+
+    /** 带 If-None-Match 条件协商的首窗读取：命中 304 时零磁盘载荷读取、零拷贝直接返回。 */
+    @JvmStatic
+    external fun nativeVfsOpenFirstWindowConditional(
+        handle: Long,
+        publicationId: String,
+        relPath: String,
+        rangeHeader: String,
+        ifNoneMatch: String,
     ): ByteArray?
 
     /** 续读复用首窗数组；仅 HTTP 206 时前 length 字节可用。 */

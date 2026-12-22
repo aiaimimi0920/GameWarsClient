@@ -3,9 +3,10 @@
 //! - `P1CurrentCardPrewarm`：信息流当前停留卡片的爽点首跳文件预热（进入开玩态后暂停）；
 //! - `P2NextCardClipPrefetch`：下一款游戏的短片预取（进入开玩态后立即冻结）。
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IoPriority {
@@ -159,12 +160,68 @@ impl ZeroStutterScheduler {
     pub fn inflight_counts(&self) -> (usize, usize) {
         (self.inflight_p0, self.inflight_background)
     }
+
+    pub fn pending_background_count(&self) -> usize {
+        self.p1_queue.len() + self.p2_queue.len()
+    }
+}
+
+/// 唤醒等待 P0 前台 VFS 并发名额的线程；与 `ZeroStutterScheduler` 成对使用。
+#[derive(Debug, Default)]
+pub struct SchedulerNotifier {
+    p0_ready: Condvar,
+}
+
+impl SchedulerNotifier {
+    pub fn new() -> Self {
+        Self {
+            p0_ready: Condvar::new(),
+        }
+    }
+
+    pub fn notify_p0(&self) {
+        self.p0_ready.notify_one();
+    }
+
+    pub fn notify_all_p0(&self) {
+        self.p0_ready.notify_all();
+    }
+
+    /// 阻塞等待直到取得 P0 名额、达到截止时间或 `should_abort` 返回 true。
+    pub fn acquire_p0_blocking<F>(
+        self: &Arc<Self>,
+        scheduler: &Arc<Mutex<ZeroStutterScheduler>>,
+        timeout: Duration,
+        mut should_abort: F,
+    ) -> Result<SchedulerPermit, bool>
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut sched = scheduler.lock();
+        loop {
+            if should_abort() {
+                return Err(true);
+            }
+            if sched.try_acquire_p0() {
+                return Ok(SchedulerPermit::wrap_with_notifier(
+                    Arc::clone(scheduler),
+                    IoPriority::P0ActiveGameVfs,
+                    Some(Arc::clone(self)),
+                ));
+            }
+            if self.p0_ready.wait_until(&mut sched, deadline).timed_out() {
+                return Err(false);
+            }
+        }
+    }
 }
 
 /// RAII 调度名额守卫：即使循环中途 `break`、提前返回或错误退出，也会 100% 归还 inflight 名额。
 pub struct SchedulerPermit {
     scheduler: Arc<Mutex<ZeroStutterScheduler>>,
     priority: IoPriority,
+    notifier: Option<Arc<SchedulerNotifier>>,
 }
 
 impl SchedulerPermit {
@@ -172,6 +229,19 @@ impl SchedulerPermit {
         Self {
             scheduler,
             priority,
+            notifier: None,
+        }
+    }
+
+    pub fn wrap_with_notifier(
+        scheduler: Arc<Mutex<ZeroStutterScheduler>>,
+        priority: IoPriority,
+        notifier: Option<Arc<SchedulerNotifier>>,
+    ) -> Self {
+        Self {
+            scheduler,
+            priority,
+            notifier,
         }
     }
 }
@@ -179,5 +249,10 @@ impl SchedulerPermit {
 impl Drop for SchedulerPermit {
     fn drop(&mut self) {
         self.scheduler.lock().complete(self.priority);
+        if self.priority == IoPriority::P0ActiveGameVfs {
+            if let Some(ref notifier) = self.notifier {
+                notifier.notify_p0();
+            }
+        }
     }
 }

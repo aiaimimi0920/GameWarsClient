@@ -8,12 +8,10 @@ use crate::auth::{
 use crate::auth_loopback::{open_system_browser, LoopbackOAuthListener};
 use crate::cloud::{CloudError, FeedFetchOutcome, GameWarsCloudClient};
 pub use crate::engine_io::{parse_single_http_range, VfsResponse};
-use crate::feed::{
-    FeedCatalogEntry, FeedClipCard, FeedGameItem, FeedSnapshot, SwipeFeedMachine,
-};
+use crate::feed::{FeedCatalogEntry, FeedClipCard, FeedGameItem, FeedSnapshot, SwipeFeedMachine};
 use crate::manifest::{is_valid_object_id, pack_game_directory};
 use crate::saves::{derive_save_namespace, AccountSaveStore};
-use crate::scheduler::ZeroStutterScheduler;
+use crate::scheduler::{SchedulerNotifier, ZeroStutterScheduler};
 use crate::storage::{CacheStats, DiskStorageManager, StorageError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -94,6 +92,7 @@ pub struct GameWarsEngine {
     pub(crate) storage: Arc<DiskStorageManager>,
     pub(crate) saves: Arc<AccountSaveStore>,
     pub(crate) scheduler: Arc<Mutex<ZeroStutterScheduler>>,
+    pub(crate) scheduler_notifier: Arc<SchedulerNotifier>,
     pub(crate) control: Arc<Mutex<ControlState>>,
     pub(crate) inflight_fetches: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>,
     pub(crate) play_io_circuit_breaker: Arc<AtomicBool>,
@@ -121,6 +120,7 @@ impl GameWarsEngine {
             storage,
             saves,
             scheduler: Arc::new(Mutex::new(ZeroStutterScheduler::new(4))),
+            scheduler_notifier: Arc::new(SchedulerNotifier::new()),
             control: Arc::new(Mutex::new(ControlState {
                 api_client,
                 auth_generation: 1,
@@ -177,6 +177,7 @@ impl GameWarsEngine {
         let mut ctrl = self.control.lock();
         if ctrl.api_client.origin() != next_client.origin() {
             self.delivery_epoch.fetch_add(1, Ordering::Release);
+            self.scheduler_notifier.notify_all_p0();
             ctrl.api_client = next_client;
             ctrl.auth_generation += 1;
             ctrl.next_oauth_attempt += 1;
@@ -262,8 +263,7 @@ impl GameWarsEngine {
         client_id: Option<&str>,
         timeout: std::time::Duration,
     ) -> Result<String, EngineError> {
-        let listener =
-            LoopbackOAuthListener::bind_default().map_err(EngineError::InvalidInput)?;
+        let listener = LoopbackOAuthListener::bind_default().map_err(EngineError::InvalidInput)?;
         let cid = client_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(DEFAULT_NATIVE_CLIENT_ID);
@@ -606,6 +606,7 @@ impl GameWarsEngine {
         publication_id: &str,
     ) -> FeedSnapshot {
         self.delivery_epoch.fetch_add(1, Ordering::Release);
+        self.scheduler_notifier.notify_all_p0();
         ctrl.revoked_publications.insert(publication_id.to_string());
         ctrl.local_publications.remove(publication_id);
         ctrl.manifests.remove(publication_id);

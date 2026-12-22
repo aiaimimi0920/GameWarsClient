@@ -9,11 +9,12 @@ mod tests {
         gamewars_engine_enter_play_json, gamewars_engine_exit_play_session_json,
         gamewars_engine_free, gamewars_engine_import_sample_json,
         gamewars_engine_jump_to_publication, gamewars_engine_list_session_saves_json,
-        gamewars_engine_load_session_slot_json, gamewars_engine_new,
-        gamewars_engine_save_session_slot_json, gamewars_engine_save_slot_json,
-        gamewars_engine_set_bearer_token_json, gamewars_engine_status_json,
-        gamewars_engine_vfs_resolve, gamewars_engine_vfs_resolve_conditional,
-        gamewars_engine_vfs_resolve_ex, gamewars_string_free, gamewars_vfs_buffer_free,
+        gamewars_engine_load_session_slot_bootstrap_json, gamewars_engine_load_session_slot_json,
+        gamewars_engine_new, gamewars_engine_prewarm_step, gamewars_engine_save_session_slot_json,
+        gamewars_engine_save_slot_json, gamewars_engine_set_bearer_token_json,
+        gamewars_engine_status_json, gamewars_engine_vfs_resolve,
+        gamewars_engine_vfs_resolve_conditional, gamewars_engine_vfs_resolve_ex,
+        gamewars_string_free, gamewars_vfs_buffer_free, gamewars_vfs_data_free,
     };
     use std::ffi::{CStr, CString};
     use std::path::Path;
@@ -192,7 +193,8 @@ mod tests {
 
             assert!(gamewars_engine_jump_to_publication(handle, pub_c.as_ptr()));
             let guest_tok = CString::new("").unwrap();
-            let guest_ptr = gamewars_engine_set_bearer_token_json(handle, guest_tok.as_ptr(), false);
+            let guest_ptr =
+                gamewars_engine_set_bearer_token_json(handle, guest_tok.as_ptr(), false);
             gamewars_string_free(guest_ptr);
             let gsave_ptr = gamewars_engine_save_slot_json(
                 handle,
@@ -201,12 +203,57 @@ mod tests {
                 payload_c.as_ptr(),
             );
             gamewars_string_free(gsave_ptr);
-            let gdel_ptr = gamewars_engine_delete_slot_json(handle, gid_c.as_ptr(), slot_c.as_ptr());
+            let gdel_ptr =
+                gamewars_engine_delete_slot_json(handle, gid_c.as_ptr(), slot_c.as_ptr());
             let gdel_val: serde_json::Value =
                 serde_json::from_str(CStr::from_ptr(gdel_ptr).to_str().unwrap()).unwrap();
             assert_eq!(gdel_val["ok"], true);
             assert_eq!(gdel_val["result"]["deleted"], true);
             gamewars_string_free(gdel_ptr);
+
+            // 验证新增 C-ABI 符号：独立零拷贝 data 释放、本地优先首帧读档与多线程预热
+            assert!(gamewars_engine_prewarm_step(handle, 8) >= 0);
+            let boot_enter = gamewars_engine_enter_play_json(handle, false);
+            let boot_val: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(boot_enter).to_str().unwrap()).unwrap();
+            let boot_sid = CString::new(
+                boot_val["result"]["activeTicket"]["sessionId"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            gamewars_string_free(boot_enter);
+            let boot_load_ptr = gamewars_engine_load_session_slot_bootstrap_json(
+                handle,
+                boot_sid.as_ptr(),
+                slot_c.as_ptr(),
+            );
+            let boot_load_val: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(boot_load_ptr).to_str().unwrap()).unwrap();
+            assert_eq!(boot_load_val["ok"], true);
+            gamewars_string_free(boot_load_ptr);
+            let boot_exit = gamewars_engine_exit_play_session_json(handle, boot_sid.as_ptr());
+            gamewars_string_free(boot_exit);
+            let mut zc_buf = gamewars_engine_vfs_resolve_conditional(
+                handle,
+                pub_c.as_ptr(),
+                CString::new("index.html").unwrap().as_ptr(),
+                ptr::null(),
+                false,
+                ptr::null(),
+            );
+            assert_eq!(zc_buf.status, 200);
+            assert!(!zc_buf.data_ptr.is_null() && zc_buf.data_len > 0);
+            let owned_ptr = zc_buf.data_ptr;
+            let owned_len = zc_buf.data_len;
+            let owned_cap = zc_buf._opaque_cap;
+            zc_buf.data_ptr = ptr::null_mut();
+            zc_buf.data_len = 0;
+            zc_buf._opaque_cap = 0;
+            gamewars_vfs_buffer_free(zc_buf);
+            gamewars_vfs_data_free(owned_ptr, owned_len, owned_cap);
+            // 二次释放同样幂等安全
+            gamewars_vfs_data_free(owned_ptr, owned_len, owned_cap);
 
             // 并发压测：8 条后台 VFS 线程与主线程 gamewars_engine_free 同步交叠，验证零 UAF 且关闭后平稳返回 503
             let handle_id = handle as usize;

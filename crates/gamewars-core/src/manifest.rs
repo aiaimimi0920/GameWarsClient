@@ -126,7 +126,10 @@ pub enum ManifestError {
         actual: u32,
     },
     #[error("爽点 {slice_id} 首跳预热总大小超过 25 MiB: {preload_bytes} bytes")]
-    SlicePreloadBudgetExceeded { slice_id: String, preload_bytes: u64 },
+    SlicePreloadBudgetExceeded {
+        slice_id: String,
+        preload_bytes: u64,
+    },
     #[error("无效的 MP4 视频容器: {0}")]
     InvalidMp4Container(&'static str),
     #[error("预设 JSON 结构非法 ({path}): {reason}")]
@@ -136,32 +139,19 @@ pub enum ManifestError {
 }
 
 pub fn is_windows_reserved_stem(stem: &str) -> bool {
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    let bytes = stem.as_bytes();
+    if !(3..=4).contains(&bytes.len()) {
+        return false;
+    }
+    let mut upper = [0u8; 4];
+    for (dst, src) in upper.iter_mut().zip(bytes.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    match &upper[..bytes.len()] {
+        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
+        [b'C', b'O', b'M', d] | [b'L', b'P', b'T', d] => (b'1'..=b'9').contains(d),
+        _ => false,
+    }
 }
 
 pub fn is_valid_object_id(id: &str) -> bool {
@@ -215,32 +205,34 @@ pub fn is_safe_relative_path(path: &str) -> bool {
 }
 
 pub fn content_type_for_path(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".html") {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return "application/octet-stream";
+    };
+    if ext.eq_ignore_ascii_case("html") {
         "text/html; charset=utf-8"
-    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+    } else if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs") {
         "text/javascript; charset=utf-8"
-    } else if lower.ends_with(".css") {
+    } else if ext.eq_ignore_ascii_case("css") {
         "text/css; charset=utf-8"
-    } else if lower.ends_with(".json") {
+    } else if ext.eq_ignore_ascii_case("json") {
         "application/json; charset=utf-8"
-    } else if lower.ends_with(".wasm") {
+    } else if ext.eq_ignore_ascii_case("wasm") {
         "application/wasm"
-    } else if lower.ends_with(".mp4") {
+    } else if ext.eq_ignore_ascii_case("mp4") {
         "video/mp4"
-    } else if lower.ends_with(".png") {
+    } else if ext.eq_ignore_ascii_case("png") {
         "image/png"
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
         "image/jpeg"
-    } else if lower.ends_with(".webp") {
+    } else if ext.eq_ignore_ascii_case("webp") {
         "image/webp"
-    } else if lower.ends_with(".svg") {
+    } else if ext.eq_ignore_ascii_case("svg") {
         "image/svg+xml"
-    } else if lower.ends_with(".mp3") {
+    } else if ext.eq_ignore_ascii_case("mp3") {
         "audio/mpeg"
-    } else if lower.ends_with(".ogg") {
+    } else if ext.eq_ignore_ascii_case("ogg") {
         "audio/ogg"
-    } else if lower.ends_with(".wav") {
+    } else if ext.eq_ignore_ascii_case("wav") {
         "audio/wav"
     } else {
         "application/octet-stream"
@@ -439,7 +431,9 @@ fn parse_box_header(
     };
 
     if box_size < header_len {
-        return Err(ManifestError::InvalidMp4Container("box_smaller_than_header"));
+        return Err(ManifestError::InvalidMp4Container(
+            "box_smaller_than_header",
+        ));
     }
     let box_end = offset
         .checked_add(box_size)
@@ -455,9 +449,7 @@ fn contains_video_track_and_h264(bytes: &[u8], trak_start: usize, trak_end: usiz
         return false;
     };
     let has_vide_hdlr = trak_slice.windows(4).any(|w| w == b"vide");
-    let has_h264_entry = trak_slice
-        .windows(4)
-        .any(|w| w == b"avc1" || w == b"avc3");
+    let has_h264_entry = trak_slice.windows(4).any(|w| w == b"avc1" || w == b"avc3");
     has_vide_hdlr && has_h264_entry
 }
 
@@ -508,7 +500,9 @@ pub fn inspect_mp4_reader_duration_ms<R: std::io::Read + std::io::Seek>(
         };
 
         if box_size < header_len {
-            return Err(ManifestError::InvalidMp4Container("box_smaller_than_header"));
+            return Err(ManifestError::InvalidMp4Container(
+                "box_smaller_than_header",
+            ));
         }
         let box_end = offset
             .checked_add(box_size)
@@ -651,7 +645,9 @@ pub fn inspect_mp4_duration_ms(bytes: &[u8]) -> Result<u32, ManifestError> {
                 return Err(ManifestError::InvalidMp4Container("missing_mvhd"));
             };
             if !found_h264_video {
-                return Err(ManifestError::InvalidMp4Container("missing_h264_video_track"));
+                return Err(ManifestError::InvalidMp4Container(
+                    "missing_h264_video_track",
+                ));
             }
             return Ok(duration_ms);
         }

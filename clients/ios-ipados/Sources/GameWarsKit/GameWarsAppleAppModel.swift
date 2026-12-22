@@ -24,6 +24,7 @@ public final class GameWarsAppleAppModel: NSObject, ObservableObject, ASWebAuthe
     private var padDisconnectObserver: NSObjectProtocol?
     private var bootWatchdogTask: Task<Void, Never>?
     private var videoLoadTask: Task<Void, Never>?
+    private var prewarmTask: Task<Void, Never>?
     private var authSession: ASWebAuthenticationSession?
     private var currentVideoUrl: URL?
 
@@ -75,6 +76,7 @@ public final class GameWarsAppleAppModel: NSObject, ObservableObject, ASWebAuthe
     deinit {
         bootWatchdogTask?.cancel()
         videoLoadTask?.cancel()
+        prewarmTask?.cancel()
         if let obs = loopObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = padConnectObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = padDisconnectObserver { NotificationCenter.default.removeObserver(obs) }
@@ -264,14 +266,53 @@ public final class GameWarsAppleAppModel: NSObject, ObservableObject, ASWebAuthe
         videoPlayer.play()
     }
 
+    public func pauseFeedMediaForOffTab() {
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        videoLoadTask?.cancel()
+        videoLoadTask = nil
+        releaseVideoDecoder()
+        if status.feed.stage.isPlaying {
+            webRuntime.sendLifecycle("pause")
+        }
+    }
+
+    public func resumeFeedMediaForTab() {
+        if status.feed.stage.isPlaying {
+            webRuntime.sendLifecycle("resume")
+        } else {
+            syncVideoClipIfNeeded()
+        }
+    }
+
+    private func scheduleCurrentCardPrewarm() {
+        prewarmTask?.cancel()
+        guard !status.feed.stage.isPlaying,
+              status.feed.currentGame != nil else {
+            prewarmTask = nil
+            return
+        }
+        prewarmTask = Task.detached(priority: .utility) { [core] in
+            // 信息流卡片停留期间排空当前卡片全部 P1 首跳预热文件（含 presetPath 与 preloadFiles）；进入开玩态或切卡自动取消。
+            for _ in 0..<8 {
+                if Task.isCancelled { break }
+                let warmed = core.prewarmStep(maxFiles: 8)
+                if warmed <= 0 { break }
+            }
+        }
+    }
+
     private func syncVideoClipIfNeeded() {
         guard !status.feed.stage.isPlaying,
               let game = status.feed.currentGame,
               let clip = status.feed.currentClip else {
+            prewarmTask?.cancel()
+            prewarmTask = nil
             videoLoadTask?.cancel()
             videoLoadTask = nil
             return
         }
+        scheduleCurrentCardPrewarm()
         if clip.clipUrl.hasPrefix("https://") || clip.clipUrl.hasPrefix("http://"),
            let directUrl = URL(string: clip.clipUrl) {
             videoLoadTask?.cancel()
@@ -322,6 +363,8 @@ public final class GameWarsAppleAppModel: NSObject, ObservableObject, ASWebAuthe
         guard let snap = try? core.enterPlay(fullCampaign: fullCampaign),
               let ticket = snap.activeTicket else { return }
         bootWatchdogTask?.cancel()
+        prewarmTask?.cancel()
+        prewarmTask = nil
         videoLoadTask?.cancel()
         // 进入开玩态立即暂停视频播放，首帧 ready 后彻底卸载解码器缓冲
         videoPlayer.pause()
@@ -361,9 +404,14 @@ public final class GameWarsAppleAppModel: NSObject, ObservableObject, ASWebAuthe
     }
 
     public func clearBlobCache() {
-        let removed = core.clearEvictableCache()
-        refreshStatus()
-        bannerMessage = "已回收 \(max(0, removed)) 个冷游戏块，账户永久存档 100% 保留"
+        Task.detached(priority: .utility) { [weak self, core] in
+            let removed = core.clearEvictableCache()
+            await MainActor.run {
+                guard let self else { return }
+                self.refreshStatus()
+                self.bannerMessage = "已回收 \(max(0, removed)) 个冷游戏块，账户永久存档 100% 保留"
+            }
+        }
     }
 
     public func signOut() {

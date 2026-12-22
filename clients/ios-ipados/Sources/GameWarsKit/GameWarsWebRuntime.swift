@@ -459,7 +459,7 @@ public final class GameWarsWebRuntime: NSObject, WKNavigationDelegate {
                     }
                     presetObj = parsed
                 }
-                let rawInitial = core.loadSessionSlotRaw(sessionId: ticket.sessionId, slot: "progress")
+                let rawInitial = core.loadSessionSlotBootstrapRaw(sessionId: ticket.sessionId, slot: "progress")
                 let parsedInitial = (try? JSONSerialization.jsonObject(with: Data(rawInitial.utf8))) as? [String: Any]
                 let initialSaveObj: Any = ((parsedInitial?["result"] as? [String: Any])?["data"]) ?? NSNull()
                 let context: [String: Any] = [

@@ -1,4 +1,4 @@
-use crate::engine::{RegisteredGameFiles, GameWarsEngine};
+use crate::engine::{GameWarsEngine, RegisteredGameFiles};
 use crate::scheduler::{IoJob, IoPriority};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -266,9 +266,10 @@ fn feed_sync_conditional_etag_304_skips_reparse_and_preserves_feed_generation() 
                 )
                 .unwrap();
             } else {
-                saw_inm = req_str
-                    .lines()
-                    .any(|l| l.to_ascii_lowercase().starts_with("if-none-match:") && l.contains("\"feed-v1\""));
+                saw_inm = req_str.lines().any(|l| {
+                    l.to_ascii_lowercase().starts_with("if-none-match:")
+                        && l.contains("\"feed-v1\"")
+                });
                 write!(
                     stream,
                     "HTTP/1.1 304 Not Modified\r\nETag: \"feed-v1\"\r\nConnection: close\r\n\r\n"
@@ -286,5 +287,130 @@ fn feed_sync_conditional_etag_304_skips_reparse_and_preserves_feed_generation() 
     let snap2 = engine.sync_remote_feed(None).unwrap();
     assert_eq!(snap2.total_games, 1);
     assert_eq!(engine.control.lock().feed_generation, gen_after_first);
-    assert!(server.join().unwrap(), "第二次刷新必须携带 If-None-Match 协商头");
+    assert!(
+        server.join().unwrap(),
+        "第二次刷新必须携带 If-None-Match 协商头"
+    );
+}
+
+#[test]
+fn p0_burst_waits_for_permit_instead_of_502_and_prewarm_parallel_drains_all_files() {
+    let dir = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let engine = GameWarsEngine::new(
+        dir.path(),
+        8 * 1024 * 1024,
+        "test",
+        Some(format!("http://{address}")),
+    )
+    .unwrap();
+
+    let total_files = 12usize;
+    let bodies: Vec<Vec<u8>> = (0..total_files)
+        .map(|i| format!("payload-file-{i:02}-{}", "x".repeat(512)).into_bytes())
+        .collect();
+    for (i, body) in bodies.iter().enumerate() {
+        register(&engine, &format!("f{i:02}.bin"), body);
+    }
+
+    let bodies_srv = bodies.clone();
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let b_ref = bodies_srv.clone();
+            std::thread::spawn(move || {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut req = Vec::new();
+                let mut byte = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).is_err() {
+                        return;
+                    }
+                    req.push(byte[0]);
+                }
+                let line = String::from_utf8_lossy(&req);
+                let first = line.lines().next().unwrap_or("");
+                if first.starts_with("GET /stop ") {
+                    return;
+                }
+                let idx = first
+                    .split("/f")
+                    .nth(1)
+                    .and_then(|s| s.get(..2))
+                    .and_then(|s| s.parse::<usize>().ok());
+                let data = idx
+                    .and_then(|i| b_ref.get(i))
+                    .map(Vec::as_slice)
+                    .unwrap_or(b"");
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = stream.write_all(data);
+            });
+            // 判断是否收到 stop 信号由主线程结束后直接 drop listener 结束
+        }
+    });
+
+    // 1) 12 路并发冷 P0 请求超过 8 名额上限时应排队等待并全部 200 成功（0 个 502），且冷小块走 RangeTeeWriter 免二次读盘
+    let before_disk_reads = engine.storage.payload_bytes_read.load(Ordering::Relaxed);
+    let mut handles = Vec::new();
+    for i in 0..total_files {
+        let eng = engine.clone();
+        let expected = bodies[i].clone();
+        handles.push(std::thread::spawn(move || {
+            let res = eng
+                .vfs_resolve("pub-test", &format!("f{i:02}.bin"), None)
+                .unwrap();
+            assert_eq!(res.status, 200);
+            assert_eq!(res.body, expected);
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(
+        engine.storage.payload_bytes_read.load(Ordering::Relaxed),
+        before_disk_reads,
+        "小体积冷回源块应通过 RangeTeeWriter 直返正文，零落盘后二次读盘"
+    );
+    assert_eq!(engine.scheduler.lock().inflight_counts(), (0, 0));
+
+    // 2) prewarm_parallel 4 路并发排空 6 个排队文件（覆盖 >4 的 preset + preloadFiles）
+    for i in 0..6 {
+        enqueue(&engine, &format!("f{i:02}.bin"));
+    }
+    assert_eq!(engine.prewarm_parallel(16, 4), 6);
+    assert_eq!(engine.pending_prewarm_count(), 0);
+    assert_eq!(engine.scheduler.lock().inflight_counts(), (0, 0));
+
+    // 3) 首帧握手 load_session_slot_bootstrap 对本地样本立即可用且绝不阻塞于慢/不可达远端
+    let sample_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("samples")
+        .join("sky-blade-bastion");
+    engine.import_local_sample_dir(&sample_dir).unwrap();
+    engine
+        .set_bearer_token("offline-tok".into(), false)
+        .unwrap();
+    let ticket = engine.enter_play(false).active_ticket.unwrap();
+    let t0 = std::time::Instant::now();
+    let boot_save = engine
+        .load_session_slot_bootstrap(&ticket.session_id, "progress")
+        .unwrap();
+    assert!(boot_save.is_none());
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "首帧本地优先读档必须毫秒级返回，耗时 {:?}",
+        t0.elapsed()
+    );
+    drop(server);
 }

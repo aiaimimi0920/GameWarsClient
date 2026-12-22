@@ -57,7 +57,7 @@ class SingleGameWebViewPool(
 
     private val appCtx = appContext.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor = Executors.newFixedThreadPool(2)
+    private val ioExecutor = Executors.newFixedThreadPool(4)
     private val mountLock = Any()
 
     @Volatile
@@ -255,6 +255,7 @@ class SingleGameWebViewPool(
                 }
 
                 val rangeHdr = request.requestHeaders["Range"] ?: request.requestHeaders["range"] ?: ""
+                val inmHdr = request.requestHeaders["If-None-Match"] ?: request.requestHeaders["if-none-match"] ?: ""
                 fun reportFailure(status: Int) {
                     val reason = when (status) {
                         410 -> "该游戏已下线或被撤销，请选择其他游戏"
@@ -273,7 +274,7 @@ class SingleGameWebViewPool(
                     onRevoked = { reportFailure(410) },
                 )
                 val response = try {
-                    webResponse(source.open(rangeHdr, isHead), expectedHost)
+                    webResponse(source.open(rangeHdr, isHead, inmHdr), expectedHost)
                 } catch (_: IOException) {
                     emptyStatusResponse(502, "Bad Gateway")
                 }
@@ -434,7 +435,7 @@ class SingleGameWebViewPool(
                     }
                     presetObj = parsedPreset
                 }
-                val initialRaw = GameWarsCoreJni.nativeLoadSessionSlotJson(handle, ticket.sessionId, "progress")
+                val initialRaw = GameWarsCoreJni.nativeLoadSessionSlotBootstrapJson(handle, ticket.sessionId, "progress")
                 val initialSaveObj = runCatching { JSONObject(initialRaw) }.getOrNull()
                     ?.optJSONObject("result")
                     ?.opt("data")
@@ -636,6 +637,7 @@ class SingleGameWebViewPool(
         val reason = when (status) {
             200 -> "OK"
             206 -> "Partial Content"
+            304 -> "Not Modified"
             400 -> "Bad Request"
             404 -> "Not Found"
             410 -> "Gone"

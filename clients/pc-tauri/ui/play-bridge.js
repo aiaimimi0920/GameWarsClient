@@ -145,8 +145,6 @@ export function createDesktopPlayBridge({
           data: msg.data ?? {},
         });
         if (!isStillCurrent()) return;
-        const latestSnap = await invoke("gamewars_get_status");
-        if (isStillCurrent()) paintStatus(latestSnap);
         const syncHint =
           rec.syncState === "syncedCloud"
             ? `已同步云端 (rev ${rec.revision})`
@@ -196,7 +194,6 @@ export function createDesktopPlayBridge({
           sessionId: captured.sessionId,
           slot,
         });
-        if (isStillCurrent()) paintStatus(await invoke("gamewars_get_status"));
         replyOverPort({
           type: "gamewars:delete-save:ack",
           reqId: msg.reqId,
@@ -280,6 +277,7 @@ export function createDesktopPlayBridge({
     const saveTask = invoke("gamewars_load_session_slot", {
       sessionId: captured.sessionId,
       slot: "progress",
+      bootstrapOnly: true,
     }).catch(() => null);
 
     let preset = null;

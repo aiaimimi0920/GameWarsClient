@@ -22,8 +22,8 @@ impl LoopbackOAuthListener {
     }
 
     pub fn bind(addr: &str) -> Result<Self, String> {
-        let listener =
-            TcpListener::bind(addr).map_err(|e| format!("绑定本地 OAuth 回环端口失败 ({addr}): {e}"))?;
+        let listener = TcpListener::bind(addr)
+            .map_err(|e| format!("绑定本地 OAuth 回环端口失败 ({addr}): {e}"))?;
         let local = listener
             .local_addr()
             .map_err(|e| format!("读取本地回环地址失败: {e}"))?;
@@ -88,7 +88,11 @@ impl LoopbackOAuthListener {
                     if buf.len() >= MAX_CALLBACK_REQUEST_BYTES
                         && !buf.windows(4).any(|w| w == b"\r\n\r\n")
                     {
-                        write_http_response(&mut stream, "413 Payload Too Large", "Request too large");
+                        write_http_response(
+                            &mut stream,
+                            "413 Payload Too Large",
+                            "Request too large",
+                        );
                         continue;
                     }
                     let text = String::from_utf8_lossy(&buf);

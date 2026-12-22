@@ -1,4 +1,4 @@
-use crate::engine::{EngineError, RegisteredGameFiles, GameWarsEngine};
+use crate::engine::{EngineError, GameWarsEngine, RegisteredGameFiles};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
 

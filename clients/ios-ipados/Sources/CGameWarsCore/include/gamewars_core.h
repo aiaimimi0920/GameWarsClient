@@ -42,6 +42,7 @@ GameWarsEngineHandle* gamewars_engine_new(
 void gamewars_engine_free(GameWarsEngineHandle* handle);
 void gamewars_string_free(char* ptr);
 void gamewars_vfs_buffer_free(GameWarsVfsBuffer buf);
+void gamewars_vfs_data_free(uint8_t* data_ptr, size_t data_len, size_t opaque_cap);
 
 char* gamewars_engine_status_json(const GameWarsEngineHandle* handle);
 char* gamewars_engine_set_bearer_token_json(
@@ -100,6 +101,38 @@ char* gamewars_engine_load_session_slot_json(
     const char* session_id,
     const char* slot
 );
+char* gamewars_engine_load_session_slot_bootstrap_json(
+    const GameWarsEngineHandle* handle,
+    const char* session_id,
+    const char* slot
+);
+int32_t gamewars_engine_prewarm_step(
+    const GameWarsEngineHandle* handle,
+    uint32_t max_files
+);
+char* gamewars_engine_delete_slot_json(
+    const GameWarsEngineHandle* handle,
+    const char* game_id,
+    const char* slot
+);
+char* gamewars_engine_delete_session_slot_json(
+    const GameWarsEngineHandle* handle,
+    const char* session_id,
+    const char* slot
+);
+char* gamewars_engine_list_session_saves_json(
+    const GameWarsEngineHandle* handle,
+    const char* session_id
+);
+char* gamewars_engine_social_json(
+    const GameWarsEngineHandle* handle,
+    uint64_t auth_generation,
+    const char* command_json
+);
+bool gamewars_engine_jump_to_publication(
+    const GameWarsEngineHandle* handle,
+    const char* publication_id
+);
 int32_t gamewars_engine_clear_cache(const GameWarsEngineHandle* handle);
 
 GameWarsVfsBuffer gamewars_engine_vfs_resolve(
@@ -115,6 +148,15 @@ GameWarsVfsBuffer gamewars_engine_vfs_resolve_ex(
     const char* rel_path,
     const char* range_header,
     bool head_only
+);
+
+GameWarsVfsBuffer gamewars_engine_vfs_resolve_conditional(
+    const GameWarsEngineHandle* handle,
+    const char* publication_id,
+    const char* rel_path,
+    const char* range_header,
+    bool head_only,
+    const char* if_none_match
 );
 
 #ifdef __cplusplus

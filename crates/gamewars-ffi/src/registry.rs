@@ -3,12 +3,12 @@
 //! - 每次调用在极短读锁内克隆 `Arc<GameWarsEngine>`，锁外执行阻塞磁盘/网络 I/O；
 //! - `destroy` 仅从注册表摘除该代际 ID，任何已在途的后台线程安全持有自身 `Arc` 直至自然结束，彻底根除 Use-After-Free 与二次释放崩溃。
 
+use gamewars_core::engine::GameWarsEngine;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use gamewars_core::engine::GameWarsEngine;
 
 static ENGINE_REGISTRY: OnceLock<RwLock<BTreeMap<usize, Arc<GameWarsEngine>>>> = OnceLock::new();
 static NEXT_ENGINE_GEN: AtomicUsize = AtomicUsize::new(1);

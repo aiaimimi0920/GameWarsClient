@@ -215,7 +215,9 @@ impl AccountSaveStore {
 
     pub fn conflict_dir(&self, namespace: &str, game_id: &str) -> Result<PathBuf, StorageError> {
         if !is_valid_object_id(namespace) || !is_valid_object_id(game_id) {
-            return Err(StorageError::InvalidIdentifier(format!("{namespace}:{game_id}")));
+            return Err(StorageError::InvalidIdentifier(format!(
+                "{namespace}:{game_id}"
+            )));
         }
         let dir = self
             .root_dir
@@ -382,7 +384,11 @@ impl AccountSaveStore {
         if need_backup {
             if let Some(cur) = current.as_ref() {
                 let cdir = self.conflict_dir(&ns, &gid)?;
-                let fname = format!("{sl}-{}-gen{}.conflict.json", now_ms(), cur.local_generation);
+                let fname = format!(
+                    "{sl}-{}-gen{}.conflict.json",
+                    now_ms(),
+                    cur.local_generation
+                );
                 let cpath = cdir.join(&fname);
                 let tmp = storage.next_unique_tmp_path("save-conflict");
                 let raw =
@@ -454,7 +460,9 @@ impl AccountSaveStore {
             }
             if let Ok(raw) = fs::read(entry.path()) {
                 if let Ok(rec) = serde_json::from_slice::<SaveSlotRecord>(&raw) {
-                    if normalize_save_id(&rec.namespace) == ns && normalize_save_id(&rec.game_id) == gid {
+                    if normalize_save_id(&rec.namespace) == ns
+                        && normalize_save_id(&rec.game_id) == gid
+                    {
                         out.push(rec);
                     }
                 }
@@ -496,11 +504,7 @@ impl AccountSaveStore {
     ) -> Result<Vec<PathBuf>, StorageError> {
         let ns = normalize_save_id(namespace);
         let gid = normalize_save_id(game_id);
-        let dir = self
-            .root_dir
-            .join("save_conflicts")
-            .join(&ns)
-            .join(&gid);
+        let dir = self.root_dir.join("save_conflicts").join(&ns).join(&gid);
         verify_dir_no_symlink(&dir)?;
         if !dir.is_dir() {
             return Ok(Vec::new());

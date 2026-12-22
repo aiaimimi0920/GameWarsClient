@@ -116,7 +116,8 @@ fn resolve_with_saved(
                 .map(|s| s.access_token)
         })
         .ok_or_else(|| {
-            "未检测到有效登录凭据，请先执行 `gamewars-cli login` 或设置 `GAMEWARS_TOKEN` 环境变量".to_string()
+            "未检测到有效登录凭据，请先执行 `gamewars-cli login` 或设置 `GAMEWARS_TOKEN` 环境变量"
+                .to_string()
         })?;
 
     Ok((api, token))

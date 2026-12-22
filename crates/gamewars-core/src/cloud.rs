@@ -494,12 +494,20 @@ impl GameWarsCloudClient {
             return Err(CloudError::InvalidEndpoint(format!("{game_id}:{slot}")));
         }
         let url = self.build_url(["v1", "me", "games", game_id, "saves", slot])?;
-        let payload = serde_json::json!({
-            "expectedRevision": expected_revision,
-            "clientPlatform": client_platform,
-            "data": data,
-        });
-        let raw_payload = payload.to_string();
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PushSavePayload<'a> {
+            expected_revision: u64,
+            client_platform: &'a str,
+            data: &'a serde_json::Value,
+        }
+        // 借用序列化：直接将 `&serde_json::Value` 写出，彻底避免 `serde_json::json!` 深克隆 2 MiB 存档树。
+        let raw_payload = serde_json::to_string(&PushSavePayload {
+            expected_revision,
+            client_platform,
+            data,
+        })
+        .map_err(|e| CloudError::InvalidJson(e.to_string()))?;
         let idem_digest = hex::encode(Sha256::digest(raw_payload.as_bytes()));
         let idem = format!("save-{expected_revision}-{}", &idem_digest[..20]);
 
@@ -580,6 +588,9 @@ impl GameWarsCloudClient {
             .map_err(|e| CloudError::Transport(e.to_string()))?;
         let val: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| CloudError::InvalidJson(e.to_string()))?;
-        Ok(val.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false))
+        Ok(val
+            .get("deleted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
     }
 }

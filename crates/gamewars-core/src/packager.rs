@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -182,7 +182,7 @@ fn stream_hash_and_probe_file(
     }
 
     let mut file = File::open(abs).map_err(|e| ManifestError::IoMessage(e.to_string()))?;
-    let mut maybe_tmp: Option<(PathBuf, File)> = match out_dir {
+    let mut maybe_tmp: Option<(PathBuf, BufWriter<File>)> = match out_dir {
         Some(target) => {
             let tmp_path = target.join("blobs").join(format!(
                 "pack.{}.{}.{}.tmp",
@@ -192,12 +192,12 @@ fn stream_hash_and_probe_file(
             ));
             let tmp_file =
                 File::create(&tmp_path).map_err(|e| ManifestError::IoMessage(e.to_string()))?;
-            Some((tmp_path, tmp_file))
+            Some((tmp_path, BufWriter::with_capacity(256 * 1024, tmp_file)))
         }
         None => None,
     };
 
-    let cleanup_tmp = |tmp: &mut Option<(PathBuf, File)>| {
+    let cleanup_tmp = |tmp: &mut Option<(PathBuf, BufWriter<File>)>| {
         if let Some((path, f)) = tmp.take() {
             drop(f);
             let _ = fs::remove_file(path);
@@ -262,7 +262,12 @@ fn stream_hash_and_probe_file(
         None
     };
 
-    if let Some((tmp_path, tmp_file)) = maybe_tmp.take() {
+    if let Some((tmp_path, mut tmp_file)) = maybe_tmp.take() {
+        if let Err(e) = tmp_file.flush() {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ManifestError::IoMessage(e.to_string()));
+        }
         drop(tmp_file);
         let dst = out_dir.unwrap().join("blobs").join(&sha256);
         if existing_blob_matches(&dst, actual_size, &sha256) {
@@ -284,7 +289,9 @@ fn stream_hash_and_probe_file(
 }
 
 /// 无跟随校验源码根目录及 `gamewars.game.json`（禁止符号链接/重解析点，强制 `<= 256 KiB` 体积上限）。
-pub(crate) fn read_manifest_from_source_dir(source_dir: &Path) -> Result<GameManifest, ManifestError> {
+pub(crate) fn read_manifest_from_source_dir(
+    source_dir: &Path,
+) -> Result<GameManifest, ManifestError> {
     let root_meta = ensure_not_symlink_or_reparse(source_dir, "source_dir")?;
     if !root_meta.is_dir() {
         return Err(ManifestError::InvalidPath("source_dir".into()));

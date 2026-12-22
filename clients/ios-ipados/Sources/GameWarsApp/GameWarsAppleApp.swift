@@ -362,6 +362,20 @@ public struct GameWarsAdaptiveRootView: View {
             }
         }
         .onAppear { model.syncRemoteFeed() }
+        .onChange(of: compactTab) { nextTab in
+            if nextTab == 0 {
+                model.resumeFeedMediaForTab()
+            } else {
+                model.pauseFeedMediaForOffTab()
+            }
+        }
+        .onChange(of: regularSection) { nextSection in
+            if nextSection == 0 {
+                model.resumeFeedMediaForTab()
+            } else {
+                model.pauseFeedMediaForOffTab()
+            }
+        }
         .onChange(of: scenePhase) { nextPhase in
             model.handleScenePhaseChange(nextPhase)
         }

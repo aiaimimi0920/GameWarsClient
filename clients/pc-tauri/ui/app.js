@@ -102,6 +102,9 @@ function switchTab(name) {
   el("view-kicker").textContent = titles[name][0];
   el("view-heading").textContent = titles[name][1];
 
+  if (name === "arcade") {
+    void invoke("gamewars_get_status").then(paintStatus).catch(() => {});
+  }
   if (name !== "feed") {
     releaseStageVideoDecoder();
     playBridge.postLifecycle("pause");
@@ -155,7 +158,17 @@ function paintFeed(feed) {
     return;
   }
 
+  const prevPlaying = Boolean(statusSnap?.playModeIoLocked);
   const isPlaying = feed.stage.type === "playing";
+  if (statusSnap) {
+    statusSnap.playModeIoLocked = isPlaying;
+    el("io-breaker-pill").textContent = isPlaying
+      ? "I/O 调度：开玩独占（后台预取已熔断）"
+      : "I/O 调度：信息流预热态";
+  }
+  if (prevPlaying !== isPlaying && typeof gamepadMonitor !== "undefined") {
+    gamepadMonitor.refresh();
+  }
   void syncDesktopSocial(game.publicationId);
   if (!isPlaying) {
     playBridge.unmountActivePlaySession();
@@ -242,8 +255,7 @@ el("cap-exit").addEventListener("click", () => void playBridge.exitPlayToFeed())
 el("cap-next").addEventListener("click", () =>
   playBridge.enqueuePlayTransition(async () => {
     playBridge.unmountActivePlaySession();
-    await invoke("gamewars_swipe_game", { delta: 1 });
-    paintStatus(await invoke("gamewars_get_status"));
+    paintFeed(await invoke("gamewars_swipe_game", { delta: 1 }));
   }),
 );
 el("cap-fold").addEventListener("click", () => {
@@ -255,15 +267,13 @@ el("cap-fold").addEventListener("click", () => {
 el("btn-prev-game").addEventListener("click", () =>
   playBridge.enqueuePlayTransition(async () => {
     playBridge.unmountActivePlaySession();
-    await invoke("gamewars_swipe_game", { delta: -1 });
-    paintStatus(await invoke("gamewars_get_status"));
+    paintFeed(await invoke("gamewars_swipe_game", { delta: -1 }));
   }),
 );
 el("btn-next-game").addEventListener("click", () =>
   playBridge.enqueuePlayTransition(async () => {
     playBridge.unmountActivePlaySession();
-    await invoke("gamewars_swipe_game", { delta: 1 });
-    paintStatus(await invoke("gamewars_get_status"));
+    paintFeed(await invoke("gamewars_swipe_game", { delta: 1 }));
   }),
 );
 el("btn-prev-clip").addEventListener("click", async () => {
@@ -496,6 +506,7 @@ const gamepadMonitor = createGamepadMonitor({
   onGamepad: handleGamepad,
   onConnectionChange: (label) => { el("gamepad-pill").textContent = label; },
   isEnabled: () => currentTab === "feed",
+  isLowFrequency: () => statusSnap?.feed?.stage?.type === "playing",
 });
 
 (async () => {

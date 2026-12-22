@@ -119,7 +119,10 @@ fn main() {
                     .unwrap_or_else(|e| fail("LOGIN_PKCE_FAILED", e));
             eprintln!("正在打开系统浏览器完成 NAccount 登录授权（127.0.0.1:43821）…");
             if let Err(err) = open_system_browser(&pkce.authorize_url) {
-                eprintln!("无法自动打开浏览器 ({err})，请手动在浏览器访问：\n{}", pkce.authorize_url);
+                eprintln!(
+                    "无法自动打开浏览器 ({err})，请手动在浏览器访问：\n{}",
+                    pkce.authorize_url
+                );
             }
             let cb_url = listener
                 .wait_for_callback(Duration::from_secs(180))

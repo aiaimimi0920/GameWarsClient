@@ -123,3 +123,39 @@ test("不支持 Gamepad API 时无后台任务", () => {
   });
   monitor.dispose();
 });
+
+test("开玩态低频轮询不占用 rAF，切回信息流态恢复 rAF", () => {
+  const win = new EventTarget();
+  const doc = new EventTarget();
+  doc.hidden = false;
+  const frames = new Map();
+  const timers = new Map();
+  let seq = 0;
+  let playing = true;
+  const inputs = [];
+  win.requestAnimationFrame = (cb) => { frames.set(++seq, cb); return seq; };
+  win.cancelAnimationFrame = (id) => frames.delete(id);
+  win.setTimeout = (cb) => { timers.set(++seq, cb); return seq; };
+  win.clearTimeout = (id) => timers.delete(id);
+  const monitor = createGamepadMonitor({
+    win, doc, nav: { getGamepads: () => [pad()] },
+    isEnabled: () => true,
+    isLowFrequency: () => playing,
+    onConnectionChange: () => {},
+    onGamepad: (p) => inputs.push(p),
+  });
+  assert.equal(frames.size, 0, "开玩态不应安排逐帧 rAF");
+  assert.equal(timers.size, 1, "开玩态应使用低频定时器检查退出组合键");
+  const [tid, cb] = [...timers.entries()][0];
+  timers.delete(tid);
+  cb();
+  assert.equal(inputs.length, 1);
+  assert.equal(timers.size, 1);
+  playing = false;
+  monitor.refresh();
+  assert.equal(timers.size, 0);
+  assert.equal(frames.size, 1);
+  monitor.dispose();
+  assert.equal(frames.size, 0);
+  assert.equal(timers.size, 0);
+});

@@ -10,12 +10,14 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
+
+const WAL_COMPACT_THRESHOLD_OPS: u64 = 256;
 
 pub const MOBILE_DEFAULT_CACHE_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 pub const DESKTOP_DEFAULT_CACHE_QUOTA_BYTES: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB
@@ -146,6 +148,9 @@ struct BlobIndexState {
 
 impl BlobIndexState {
     fn touch_blob(&mut self, sha256: &str) {
+        if self.pinned_blobs.contains(sha256) {
+            return;
+        }
         let clock = self.clock;
         let Some(entry) = self.blobs.get_mut(sha256) else {
             return;
@@ -162,7 +167,7 @@ impl BlobIndexState {
         self.lru_order.insert((next_touch, key));
     }
 
-    fn insert_or_replace_blob(&mut self, sha256: &str, size: u64) {
+    fn insert_or_replace_blob(&mut self, sha256: &str, size: u64) -> u64 {
         self.clock += 1;
         let clk = self.clock;
         if let Some(existing) = self.blobs.get_mut(sha256) {
@@ -177,7 +182,7 @@ impl BlobIndexState {
                 .saturating_add(size);
             self.lru_order.remove(&(old_touch, Arc::clone(&key)));
             self.lru_order.insert((clk, key));
-            return;
+            return clk;
         }
         let key: Arc<str> = Arc::from(sha256);
         self.lru_order.insert((clk, Arc::clone(&key)));
@@ -190,6 +195,7 @@ impl BlobIndexState {
             },
         );
         self.used_bytes = self.used_bytes.saturating_add(size);
+        clk
     }
 
     fn remove_blob(&mut self, sha256: &str) -> Option<BlobEntry> {
@@ -206,6 +212,7 @@ pub struct DiskStorageManager {
     root_dir: PathBuf,
     index: Mutex<BlobIndexState>,
     persist_mutex: Mutex<()>,
+    wal_ops: AtomicU64,
     tmp_seq: AtomicU64,
     #[cfg(test)]
     pub(crate) payload_bytes_read: AtomicU64,
@@ -233,6 +240,7 @@ impl DiskStorageManager {
         }
 
         let index_path = root.join("cache-index.json");
+        let wal_path = root.join("cache-index.wal");
         let loaded: Option<LoadedCacheIndex> = fs::read(&index_path)
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok());
@@ -257,6 +265,41 @@ impl DiskStorageManager {
                     continue;
                 }
                 pending.insert(sha, meta);
+            }
+        }
+        // 回放追加式 WAL（单块提交 O(1) 落盘）；有 WAL 条目时启动后自动压实到 cache-index.json。
+        if let Ok(wal_raw) = fs::read_to_string(&wal_path) {
+            dirty = true;
+            for line in wal_raw.lines() {
+                let mut parts = line.split_ascii_whitespace();
+                match parts.next() {
+                    Some("P") => {
+                        if let (Some(sha), Some(sz), Some(clk)) = (
+                            parts.next(),
+                            parts.next().and_then(|s| s.parse::<u64>().ok()),
+                            parts.next().and_then(|s| s.parse::<u64>().ok()),
+                        ) {
+                            if is_hex64(sha) && sz > 0 {
+                                clock = clock.max(clk);
+                                pending.insert(
+                                    sha.to_string(),
+                                    PersistedBlobMeta {
+                                        size: sz,
+                                        last_touch: clk,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Some("D") => {
+                        if let Some(sha) = parts.next() {
+                            if is_hex64(sha) {
+                                pending.remove(sha);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -338,6 +381,7 @@ impl DiskStorageManager {
                 active_pin_publication: None,
             }),
             persist_mutex: Mutex::new(()),
+            wal_ops: AtomicU64::new(0),
             tmp_seq: AtomicU64::new(1),
             #[cfg(test)]
             payload_bytes_read: AtomicU64::new(0),
@@ -370,6 +414,10 @@ impl DiskStorageManager {
 
     fn persist_index_snapshot(&self) -> Result<(), StorageError> {
         let _writer_guard = self.persist_mutex.lock();
+        self.persist_index_snapshot_locked()
+    }
+
+    fn persist_index_snapshot_locked(&self) -> Result<(), StorageError> {
         let snapshot = {
             let idx = self.index.lock();
             let mut blobs = Vec::with_capacity(idx.blobs.len());
@@ -392,6 +440,44 @@ impl DiskStorageManager {
         let tmp = self.next_unique_tmp_path("cache-index");
         fs::write(&tmp, bytes).map_err(|e| StorageError::Io(e.to_string()))?;
         fs::rename(&tmp, self.root_dir.join("cache-index.json"))
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        let _ = fs::remove_file(self.root_dir.join("cache-index.wal"));
+        self.wal_ops.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// O(1) 追加 WAL 日志，避免每次单块落盘触发 O(N) 整份 cache-index.json 序列化与原子重命名；
+    /// 当累计操作数达到阈值后压实为快照并清理 WAL。
+    fn append_wal_commit(
+        &self,
+        put_sha: &str,
+        put_size: u64,
+        put_clock: u64,
+        evicted: &[String],
+    ) -> Result<(), StorageError> {
+        let _writer_guard = self.persist_mutex.lock();
+        let ops = self
+            .wal_ops
+            .fetch_add(1 + evicted.len() as u64, Ordering::Relaxed)
+            + 1
+            + evicted.len() as u64;
+        if ops >= WAL_COMPACT_THRESHOLD_OPS || !self.root_dir.join("cache-index.json").is_file() {
+            return self.persist_index_snapshot_locked();
+        }
+        let mut buf = String::with_capacity(96 + evicted.len() * 68);
+        for sha in evicted {
+            buf.push_str("D ");
+            buf.push_str(sha);
+            buf.push('\n');
+        }
+        use std::fmt::Write as _;
+        let _ = writeln!(buf, "P {put_sha} {put_size} {put_clock}");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root_dir.join("cache-index.wal"))
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        f.write_all(buf.as_bytes())
             .map_err(|e| StorageError::Io(e.to_string()))?;
         Ok(())
     }
@@ -442,7 +528,10 @@ impl DiskStorageManager {
     pub fn clear_pins(&self) {
         let mut idx = self.index.lock();
         idx.active_pin_publication = None;
-        idx.pinned_blobs.clear();
+        let previously_pinned: Vec<Arc<str>> = idx.pinned_blobs.drain().collect();
+        for sha in previously_pinned {
+            idx.touch_blob(&sha);
+        }
     }
 
     pub fn has_blob(&self, sha256: &str) -> bool {
@@ -632,11 +721,26 @@ impl DiskStorageManager {
         total_size: u64,
         pin_for_publication: Option<&str>,
     ) -> Result<Vec<String>, StorageError> {
+        self.commit_verified_tmp_file_inner(
+            tmp_path,
+            verified_sha256,
+            total_size,
+            pin_for_publication,
+            true,
+        )
+    }
+
+    fn commit_verified_tmp_file_inner(
+        &self,
+        tmp_path: &Path,
+        verified_sha256: &str,
+        total_size: u64,
+        pin_for_publication: Option<&str>,
+        persist_now: bool,
+    ) -> Result<Vec<String>, StorageError> {
         if !is_hex64(verified_sha256) || total_size == 0 {
             let _ = fs::remove_file(tmp_path);
-            return Err(StorageError::InvalidIdentifier(
-                verified_sha256.to_string(),
-            ));
+            return Err(StorageError::InvalidIdentifier(verified_sha256.to_string()));
         }
         if self.has_blob(verified_sha256) {
             let _ = fs::remove_file(tmp_path);
@@ -673,45 +777,92 @@ impl DiskStorageManager {
             }
         }
 
-        {
+        let put_clock = {
             let mut idx = self.index.lock();
             idx.reserved_bytes = idx.reserved_bytes.saturating_sub(total_size);
-            idx.insert_or_replace_blob(verified_sha256, total_size);
+            let clk = idx.insert_or_replace_blob(verified_sha256, total_size);
             if let Some(pub_id) = pin_for_publication {
                 if idx.active_pin_publication.as_deref() == Some(pub_id) {
                     idx.pinned_blobs.insert(Arc::from(verified_sha256));
                 }
             }
+            clk
+        };
+        if persist_now {
+            self.append_wal_commit(verified_sha256, total_size, put_clock, &evicted)?;
         }
-        self.persist_index_snapshot()?;
         Ok(evicted)
     }
 
-    /// 批量导入本地样本分块：所有新块落盘后仅合并执行一次 `cache-index.json` 原子序列化落盘，消除 O(N^2) 索引重写放大。
+    /// 批量导入本地样本分块：流式 64 KiB 边读边哈希直写临时文件（O(1) 堆内存），所有新块落盘后合并执行一次快照。
     pub fn put_blobs_from_paths_batch<'a, I>(&self, entries: I) -> Result<usize, StorageError>
     where
         I: IntoIterator<Item = (&'a String, &'a PathBuf)>,
     {
         let mut inserted = 0usize;
         let mut batch_err: Option<StorageError> = None;
+        let mut buf = [0u8; 64 * 1024];
         for (sha, path) in entries {
+            if !is_hex64(sha) {
+                batch_err = Some(StorageError::InvalidIdentifier(sha.clone()));
+                break;
+            }
             if !self.has_blob(sha) {
-                let bytes = match fs::read(path) {
-                    Ok(b) => b,
+                let mut src = match File::open(path) {
+                    Ok(f) => f,
                     Err(e) => {
                         batch_err = Some(StorageError::Io(e.to_string()));
                         break;
                     }
                 };
-                let blob = HashedBlob::new(&bytes);
-                if blob.sha() != sha {
+                let tmp_path = self.next_unique_tmp_path("batch");
+                let tmp_file = match File::create(&tmp_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        batch_err = Some(StorageError::Io(e.to_string()));
+                        break;
+                    }
+                };
+                let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+                let mut digest = Sha256::new();
+                let mut total_size = 0u64;
+                let stream_res = (|| -> Result<(), StorageError> {
+                    loop {
+                        let n = src
+                            .read(&mut buf)
+                            .map_err(|e| StorageError::Io(e.to_string()))?;
+                        if n == 0 {
+                            break;
+                        }
+                        total_size = total_size.saturating_add(n as u64);
+                        digest.update(&buf[..n]);
+                        writer
+                            .write_all(&buf[..n])
+                            .map_err(|e| StorageError::Io(e.to_string()))?;
+                    }
+                    writer
+                        .flush()
+                        .map_err(|e| StorageError::Io(e.to_string()))?;
+                    Ok(())
+                })();
+                drop(writer);
+                if let Err(e) = stream_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    batch_err = Some(e);
+                    break;
+                }
+                let actual = hex::encode(digest.finalize());
+                if &actual != sha {
+                    let _ = fs::remove_file(&tmp_path);
                     batch_err = Some(StorageError::ChecksumMismatch {
                         expected: sha.clone(),
-                        actual: blob.sha,
+                        actual,
                     });
                     break;
                 }
-                if let Err(e) = self.put_hashed_blob_inner(&blob, None, false) {
+                if let Err(e) =
+                    self.commit_verified_tmp_file_inner(&tmp_path, sha, total_size, None, false)
+                {
                     batch_err = Some(e);
                     break;
                 }
@@ -773,18 +924,19 @@ impl DiskStorageManager {
             }
         }
 
-        {
+        let put_clock = {
             let mut idx = self.index.lock();
             idx.reserved_bytes = idx.reserved_bytes.saturating_sub(size);
-            idx.insert_or_replace_blob(expected_sha256, size);
+            let clk = idx.insert_or_replace_blob(expected_sha256, size);
             if let Some(pub_id) = pin_for_publication {
                 if idx.active_pin_publication.as_deref() == Some(pub_id) {
                     idx.pinned_blobs.insert(Arc::from(expected_sha256));
                 }
             }
-        }
+            clk
+        };
         if persist_now {
-            self.persist_index_snapshot()?;
+            self.append_wal_commit(expected_sha256, size, put_clock, &evicted)?;
         }
         Ok(evicted)
     }
@@ -796,6 +948,15 @@ impl DiskStorageManager {
         let _ = fs::remove_file(self.blob_path(sha256));
         let mut idx = self.index.lock();
         idx.remove_blob(sha256);
+    }
+
+    pub fn flush_index_snapshot(&self) -> Result<(), StorageError> {
+        if self.wal_ops.load(Ordering::Relaxed) > 0
+            || self.root_dir.join("cache-index.wal").is_file()
+        {
+            return self.persist_index_snapshot();
+        }
+        Ok(())
     }
 
     /// 锁外按闭区间 `Some((start, end_inclusive))` 读取磁盘块；若磁盘发生截断/短读，立即判定损坏并失效缓存返回 `Ok(None)` 触发回源恢复。
@@ -873,15 +1034,15 @@ impl DiskStorageManager {
             }
             let len = usize::try_from(expected_len)
                 .map_err(|_| StorageError::Io("blob_slice_too_large".into()))?;
-            let mut data = vec![0u8; len];
-            match file.read_exact(&mut data) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-                    drop(file);
-                    self.invalidate_corrupted_blob(sha256);
-                    return Ok(None);
-                }
-                Err(e) => return Err(StorageError::Io(e.to_string())),
+            let mut data = Vec::with_capacity(len);
+            let copied = (&mut file)
+                .take(expected_len)
+                .read_to_end(&mut data)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            if copied != len {
+                drop(file);
+                self.invalidate_corrupted_blob(sha256);
+                return Ok(None);
             }
             #[cfg(test)]
             self.payload_bytes_read
@@ -944,5 +1105,34 @@ impl DiskStorageManager {
             pinned_blob_count: idx.pinned_blobs.len(),
             permanent_save_count,
         }
+    }
+}
+
+impl Drop for DiskStorageManager {
+    fn drop(&mut self) {
+        let _ = self.flush_index_snapshot();
+    }
+}
+
+#[cfg(test)]
+mod wal_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn wal_commit_is_durable_without_snapshot_flush_and_compacts_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = DiskStorageManager::open(dir.path(), 4 * 1024 * 1024).unwrap();
+        let payload = vec![7u8; 4096];
+        let sha = hex::encode(Sha256::digest(&payload));
+        storage.put_blob_verified(&sha, &payload, None).unwrap();
+        // WAL 已记录，未达到压实阈值前不重写 cache-index.json
+        assert!(dir.path().join("cache-index.wal").is_file());
+        // 模拟进程突然崩溃（跳过 Drop 压实），验证重启可完整回放 WAL 恢复块
+        std::mem::forget(storage);
+        let recovered = DiskStorageManager::open(dir.path(), 4 * 1024 * 1024).unwrap();
+        assert!(recovered.has_blob(&sha));
+        assert_eq!(recovered.stats(0).blob_count, 1);
+        assert!(!dir.path().join("cache-index.wal").is_file());
     }
 }

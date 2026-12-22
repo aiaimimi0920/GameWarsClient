@@ -8,10 +8,11 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,7 +168,11 @@ impl GameWarsCloudClient {
             return Ok(found);
         }
         let controls = if manifest.controls.is_empty() {
-            vec!["touch".to_string(), "keyboard".to_string(), "mouse".to_string()]
+            vec![
+                "touch".to_string(),
+                "keyboard".to_string(),
+                "mouse".to_string(),
+            ]
         } else {
             manifest.controls
         };
@@ -314,65 +319,68 @@ impl GameWarsCloudClient {
 
             thread::scope(|scope| {
                 for _ in 0..worker_count {
-                    scope.spawn(|| {
-                        loop {
-                            if first_err.lock().is_some() {
-                                break;
-                            }
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= missing.len() {
-                                break;
-                            }
-                            let res = (|| -> Result<(), CloudError> {
-                                let sha = missing[idx]
-                                    .get("sha256")
-                                    .and_then(|v| v.as_str())
-                                    .ok_or_else(|| {
-                                        CloudError::InvalidJson("missing blob sha256".into())
-                                    })?;
-                                let src_path = blob_sources.get(sha).ok_or_else(|| {
-                                    CloudError::Manifest(format!("未找到本地分块源路径: {sha}"))
+                    scope.spawn(|| loop {
+                        if first_err.lock().is_some() {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= missing.len() {
+                            break;
+                        }
+                        let res = (|| -> Result<(), CloudError> {
+                            let sha = missing[idx]
+                                .get("sha256")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| {
+                                    CloudError::InvalidJson("missing blob sha256".into())
                                 })?;
-                                let raw = read_verified_source_blob(src_path, sha)?;
-                                let put_url = self.build_url([
-                                    "v1",
-                                    "games",
-                                    game_id,
-                                    "versions",
-                                    &version_id,
-                                    "blobs",
-                                    sha,
-                                ])?;
-                                match self
-                                    .agent
-                                    .put(put_url.as_str())
-                                    .set("Authorization", &auth_hdr)
-                                    .set("Content-Type", "application/octet-stream")
-                                    .set("Content-Length", &raw.len().to_string())
-                                    .send_bytes(&raw)
-                                {
-                                    Ok(_) => {
-                                        uploaded_count.fetch_add(1, Ordering::AcqRel);
-                                        Ok(())
-                                    }
-                                    Err(ureq::Error::Status(code, r)) => Err(
-                                        Self::parse_api_error(
-                                            code,
-                                            &r.into_string().unwrap_or_default(),
-                                        ),
-                                    ),
-                                    Err(ureq::Error::Transport(t)) => {
-                                        Err(CloudError::Transport(t.to_string()))
+                            let src_path = blob_sources.get(sha).ok_or_else(|| {
+                                CloudError::Manifest(format!("未找到本地分块源路径: {sha}"))
+                            })?;
+                            let (expected_len, reader) =
+                                open_verified_streaming_blob(src_path, sha)?;
+                            let put_url = self.build_url([
+                                "v1",
+                                "games",
+                                game_id,
+                                "versions",
+                                &version_id,
+                                "blobs",
+                                sha,
+                            ])?;
+                            match self
+                                .agent
+                                .put(put_url.as_str())
+                                .timeout(Duration::from_secs(180))
+                                .set("Authorization", &auth_hdr)
+                                .set("Content-Type", "application/octet-stream")
+                                .set("Content-Length", &expected_len.to_string())
+                                .send(reader)
+                            {
+                                Ok(_) => {
+                                    uploaded_count.fetch_add(1, Ordering::AcqRel);
+                                    Ok(())
+                                }
+                                Err(ureq::Error::Status(code, r)) => Err(Self::parse_api_error(
+                                    code,
+                                    &r.into_string().unwrap_or_default(),
+                                )),
+                                Err(ureq::Error::Transport(t)) => {
+                                    let msg = t.to_string();
+                                    if msg.contains("SOURCE_BLOB_MUTATED_DURING_UPLOAD") {
+                                        Err(CloudError::Manifest(msg))
+                                    } else {
+                                        Err(CloudError::Transport(msg))
                                     }
                                 }
-                            })();
-                            if let Err(err) = res {
-                                let mut slot = first_err.lock();
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                break;
                             }
+                        })();
+                        if let Err(err) = res {
+                            let mut slot = first_err.lock();
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            break;
                         }
                     });
                 }
@@ -501,34 +509,92 @@ impl GameWarsCloudClient {
     }
 }
 
-fn read_verified_source_blob(path: &Path, expected_sha: &str) -> Result<Vec<u8>, CloudError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| CloudError::Manifest(format!("读取源文件元数据失败 ({}): {e}", path.display())))?;
+/// 64 KiB 固定缓冲流式上传适配器：边发边算 SHA-256，4 路并发峰值内存由 128 MiB 降至 256 KiB；
+/// 若源文件在上传途中发生并发篡改或截断，在 EOF 前立刻返回错误中断传输。
+struct VerifiedBlobReader {
+    inner: BufReader<File>,
+    expected_len: u64,
+    expected_sha: String,
+    seen: u64,
+    digest: Option<Sha256>,
+    verified: bool,
+}
+
+impl Read for VerifiedBlobReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.verified {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.seen = self.seen.saturating_add(n as u64);
+            if self.seen > self.expected_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "SOURCE_BLOB_MUTATED_DURING_UPLOAD: size grew",
+                ));
+            }
+            if let Some(ref mut d) = self.digest {
+                d.update(&buf[..n]);
+            }
+            return Ok(n);
+        }
+        if self.seen != self.expected_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "SOURCE_BLOB_MUTATED_DURING_UPLOAD: expected {} bytes, got {}",
+                    self.expected_len, self.seen
+                ),
+            ));
+        }
+        let actual_sha = self
+            .digest
+            .take()
+            .map(|d| hex::encode(d.finalize()))
+            .unwrap_or_default();
+        if actual_sha != self.expected_sha {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "SOURCE_BLOB_MUTATED_DURING_UPLOAD: expected SHA-256 {}, got {actual_sha}",
+                    self.expected_sha
+                ),
+            ));
+        }
+        self.verified = true;
+        Ok(0)
+    }
+}
+
+fn open_verified_streaming_blob(
+    path: &Path,
+    expected_sha: &str,
+) -> Result<(u64, VerifiedBlobReader), CloudError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        CloudError::Manifest(format!("读取源文件元数据失败 ({}): {e}", path.display()))
+    })?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(CloudError::Manifest(format!(
             "拒绝读取非普通文件或符号链接: {}",
             path.display()
         )));
     }
-    if meta.len() == 0 || meta.len() > MAX_SINGLE_FILE_BYTES {
-        return Err(CloudError::AssetSizeOutOfBounds { size: meta.len() });
+    let expected_len = meta.len();
+    if expected_len == 0 || expected_len > MAX_SINGLE_FILE_BYTES {
+        return Err(CloudError::AssetSizeOutOfBounds { size: expected_len });
     }
     let file = File::open(path)
         .map_err(|e| CloudError::Manifest(format!("打开源文件失败 ({}): {e}", path.display())))?;
-    let mut raw = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_SINGLE_FILE_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| CloudError::Manifest(format!("读取源文件失败 ({}): {e}", path.display())))?;
-    if raw.is_empty() || (raw.len() as u64) > MAX_SINGLE_FILE_BYTES {
-        return Err(CloudError::AssetSizeOutOfBounds {
-            size: raw.len() as u64,
-        });
-    }
-    let actual_sha = hex::encode(Sha256::digest(&raw));
-    if actual_sha != expected_sha {
-        return Err(CloudError::Manifest(format!(
-            "上传期间源文件被并发修改（期望 SHA-256 {expected_sha}，实际 {actual_sha}）"
-        )));
-    }
-    Ok(raw)
+    Ok((
+        expected_len,
+        VerifiedBlobReader {
+            inner: BufReader::with_capacity(64 * 1024, file),
+            expected_len,
+            expected_sha: expected_sha.to_string(),
+            seen: 0,
+            digest: Some(Sha256::new()),
+            verified: false,
+        },
+    ))
 }

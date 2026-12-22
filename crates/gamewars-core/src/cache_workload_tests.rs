@@ -165,6 +165,18 @@ fn conditional_negotiation_and_android_first_window_enforce_exact_bounds() {
     );
     assert_eq!(suffix_first.body, data[total - 5..]);
 
+    // Android 首窗条件协商 304 快路径：命中 ETag 时 0 字节读盘
+    let before_fw_304 = engine.storage.payload_bytes_read.load(Ordering::Relaxed);
+    let fw_304 = engine
+        .vfs_resolve_first_window_conditional("pub-cond", "big.bin", None, Some(&etag))
+        .unwrap();
+    assert_eq!(fw_304.status, 304);
+    assert!(fw_304.body.is_empty());
+    assert_eq!(
+        engine.storage.payload_bytes_read.load(Ordering::Relaxed),
+        before_fw_304
+    );
+
     assert!(matches!(
         engine.vfs_resolve_first_window("pub-cond", "big.bin", Some("bytes=999999-")),
         Err(EngineError::RangeNotSatisfiable { total_size }) if total_size == total as u64
@@ -196,7 +208,10 @@ fn clean_reopen_skips_disk_rewrite_still_repairs_corruption_and_evicts_lru() {
         .put_blob_verified(&blobs[1].0, &blobs[1].1, None)
         .unwrap();
     // 触摸 blobs[0]，使 blobs[1] 成为最旧未锁定块
-    assert!(storage.read_blob_slice(&blobs[0].0, None, true).unwrap().is_some());
+    assert!(storage
+        .read_blob_slice(&blobs[0].0, None, true)
+        .unwrap()
+        .is_some());
     let evicted = storage
         .put_blob_verified(&blobs[2].0, &blobs[2].1, None)
         .unwrap();
@@ -239,10 +254,18 @@ fn clean_reopen_skips_disk_rewrite_still_repairs_corruption_and_evicts_lru() {
 
     // 只读探测空存档槽不应在磁盘上创建空目录
     let saves = AccountSaveStore::open(dir.path()).unwrap();
-    assert!(saves.read_save("guest", "game-never-saved", "progress").unwrap().is_none());
+    assert!(saves
+        .read_save("guest", "game-never-saved", "progress")
+        .unwrap()
+        .is_none());
     assert!(saves
         .delete_local_save("guest", "game-never-saved", "progress")
         .unwrap()
         .is_none());
-    assert!(!dir.path().join("saves").join("guest").join("game-never-saved").exists());
+    assert!(!dir
+        .path()
+        .join("saves")
+        .join("guest")
+        .join("game-never-saved")
+        .exists());
 }

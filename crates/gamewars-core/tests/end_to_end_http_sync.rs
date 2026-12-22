@@ -1,10 +1,10 @@
+use gamewars_core::engine::{EngineError, GameWarsEngine};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use tempfile::tempdir;
-use gamewars_core::engine::{EngineError, GameWarsEngine};
 
 #[test]
 fn remote_oauth_exchange_vfs_cache_404_vs_410_revocation_and_account_isolated_cas_conflict() {
@@ -216,7 +216,8 @@ fn remote_oauth_exchange_vfs_cache_404_vs_410_revocation_and_account_isolated_ca
 
     let tmp = tempdir().unwrap();
     let origin = format!("http://{addr}");
-    let engine = GameWarsEngine::new(tmp.path(), 64 * 1024 * 1024, "ios", Some(origin.clone())).unwrap();
+    let engine =
+        GameWarsEngine::new(tmp.path(), 64 * 1024 * 1024, "ios", Some(origin.clone())).unwrap();
 
     // 1. OAuth2 PKCE 单次事务绑定与 code + verifier 兑换核验（篡改 state 或重复消费均拒绝）
     let pkce = engine
@@ -386,7 +387,8 @@ fn guards_oauth_peek_before_take_supersede_midflight_auth_switch_and_first_save_
                         slow_oauth_release_req.wait();
                         (
                             "200 OK",
-                            "{\"access_token\":\"stale-jwt\",\"token_type\":\"Bearer\"}".to_string(),
+                            "{\"access_token\":\"stale-jwt\",\"token_type\":\"Bearer\"}"
+                                .to_string(),
                         )
                     } else {
                         (
@@ -458,7 +460,8 @@ fn guards_oauth_peek_before_take_supersede_midflight_auth_switch_and_first_save_
 
     let tmp = tempdir().unwrap();
     let origin = format!("http://{addr}");
-    let engine = GameWarsEngine::new(tmp.path(), 64 * 1024 * 1024, "pc", Some(origin.clone())).unwrap();
+    let engine =
+        GameWarsEngine::new(tmp.path(), 64 * 1024 * 1024, "pc", Some(origin.clone())).unwrap();
     let sample_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -473,7 +476,9 @@ fn guards_oauth_peek_before_take_supersede_midflight_auth_switch_and_first_save_
         .start_naccount_pkce(Some(&origin), "gamewars-pc", "gamewars://oauth/callback")
         .unwrap();
     assert!(engine
-        .complete_oauth_callback("gamewars://oauth/callback?code=good_code&state=bogus_state_12345678")
+        .complete_oauth_callback(
+            "gamewars://oauth/callback?code=good_code&state=bogus_state_12345678"
+        )
         .is_err());
     let alice = engine
         .complete_oauth_callback(&format!(
@@ -504,19 +509,14 @@ fn guards_oauth_peek_before_take_supersede_midflight_auth_switch_and_first_save_
     assert_eq!(engine.status_snapshot().authenticated_principal, None);
 
     // C. 在途读档期间切换账户：旧局请求必须返回 SessionRevoked，绝不污染新账户或返回旧账户记录
-    engine
-        .set_bearer_token("good-jwt".into(), true)
-        .unwrap();
+    engine.set_bearer_token("good-jwt".into(), true).unwrap();
     let alice_ticket = engine.enter_play(false).active_ticket.unwrap();
     let eng_load = engine.clone();
     let sid_alice = alice_ticket.session_id.clone();
-    let load_join =
-        thread::spawn(move || eng_load.load_session_slot(&sid_alice, "switch_slot"));
+    let load_join = thread::spawn(move || eng_load.load_session_slot(&sid_alice, "switch_slot"));
     slow_load_entered.wait();
     // 切换至 user:bob：原子撤销旧局票据并切换存档分仓
-    engine
-        .set_bearer_token("bob-jwt".into(), true)
-        .unwrap();
+    engine.set_bearer_token("bob-jwt".into(), true).unwrap();
     assert!(engine.status_snapshot().feed.active_ticket.is_none());
     slow_load_release.wait();
     assert!(matches!(
@@ -533,8 +533,7 @@ fn guards_oauth_peek_before_take_supersede_midflight_auth_switch_and_first_save_
     let bob_ticket = engine.enter_play(false).active_ticket.unwrap();
     let eng_cas = engine.clone();
     let sid_bob = bob_ticket.session_id.clone();
-    let cas_load_join =
-        thread::spawn(move || eng_cas.load_session_slot(&sid_bob, "first_cas"));
+    let cas_load_join = thread::spawn(move || eng_cas.load_session_slot(&sid_bob, "first_cas"));
     first_save_entered.wait();
     let saved = engine
         .save_session_slot(
@@ -595,142 +594,149 @@ fn creator_auto_ensure_game_differential_upload_publish_unlist_and_save_delete()
             let blob_puts_req = blob_puts_srv.clone();
             let missing_req = missing_blobs_srv.clone();
             thread::spawn(move || {
-            let mut data = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut expected_total: Option<usize> = None;
-            loop {
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                data.extend_from_slice(&chunk[..n]);
-                if expected_total.is_none() {
-                    if let Some(hdr_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let body_start = hdr_end + 4;
-                        let hdr_str = String::from_utf8_lossy(&data[..hdr_end]);
-                        let cl = hdr_str
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                if k.eq_ignore_ascii_case("content-length") {
-                                    v.trim().parse::<usize>().ok()
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0);
-                        expected_total = Some(body_start + cl);
-                    }
-                }
-                if let Some(tot) = expected_total {
-                    if data.len() >= tot {
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
                         break;
                     }
+                    data.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(hdr_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let body_start = hdr_end + 4;
+                            let hdr_str = String::from_utf8_lossy(&data[..hdr_end]);
+                            let cl = hdr_str
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(body_start + cl);
+                        }
+                    }
+                    if let Some(tot) = expected_total {
+                        if data.len() >= tot {
+                            break;
+                        }
+                    }
                 }
-            }
-            let req = String::from_utf8_lossy(&data);
-            let first_line = req.lines().next().unwrap_or("");
+                let req = String::from_utf8_lossy(&data);
+                let first_line = req.lines().next().unwrap_or("");
 
-            let (status, body) = if first_line.starts_with("GET /v1/me/games ") {
-                if game_created_req.load(Ordering::Acquire) {
+                let (status, body) = if first_line.starts_with("GET /v1/me/games ") {
+                    if game_created_req.load(Ordering::Acquire) {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "items": [{
+                                    "id": "game-auto-1",
+                                    "slug": "sky-blade-bastion",
+                                    "title": "浮空刃城：机械龙战",
+                                    "summary": "双刀机械龙爽点秒开",
+                                    "orientation": "landscape",
+                                    "controls": ["touch", "keyboard"],
+                                    "state": "active",
+                                    "revision": 2,
+                                    "publication": null
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("200 OK", "{\"items\":[]}".to_string())
+                    }
+                } else if first_line.starts_with("POST /v1/games ") {
+                    game_created_req.store(true, Ordering::Release);
+                    (
+                        "201 Created",
+                        serde_json::json!({
+                            "id": "game-auto-1",
+                            "slug": "sky-blade-bastion",
+                            "title": "浮空刃城：机械龙战",
+                            "summary": "双刀机械龙爽点秒开",
+                            "orientation": "landscape",
+                            "controls": ["touch", "keyboard"],
+                            "state": "active",
+                            "revision": 1,
+                            "publication": null
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with("POST /v1/games/game-auto-1/versions ") {
+                    (
+                        "201 Created",
+                        serde_json::json!({
+                            "id": "ver-auto-1",
+                            "revision": 1,
+                            "missingBlobs": missing_req
+                        })
+                        .to_string(),
+                    )
+                } else if first_line
+                    .starts_with("PUT /v1/games/game-auto-1/versions/ver-auto-1/blobs/")
+                {
+                    blob_puts_req.fetch_add(1, Ordering::AcqRel);
+                    ("200 OK", "{\"stored\":true}".to_string())
+                } else if first_line
+                    .starts_with("POST /v1/games/game-auto-1/versions/ver-auto-1/submit ")
+                {
+                    (
+                        "200 OK",
+                        "{\"id\":\"ver-auto-1\",\"state\":\"pending_review\"}".to_string(),
+                    )
+                } else if first_line.starts_with("GET /v1/games/game-auto-1/versions ") {
                     (
                         "200 OK",
                         serde_json::json!({
                             "items": [{
-                                "id": "game-auto-1",
-                                "slug": "sky-blade-bastion",
+                                "id": "ver-auto-1",
+                                "label": "v0.2.0",
                                 "title": "浮空刃城：机械龙战",
-                                "summary": "双刀机械龙爽点秒开",
-                                "orientation": "landscape",
-                                "controls": ["touch", "keyboard"],
-                                "state": "active",
-                                "revision": 2,
+                                "fileCount": 11,
+                                "totalBytes": 4096,
+                                "missingBlobCount": 0,
+                                "state": "approved",
+                                "revision": 3,
                                 "publication": null
                             }]
                         })
                         .to_string(),
                     )
+                } else if first_line.starts_with("POST /v1/game-versions/ver-auto-1/publish ") {
+                    (
+                        "200 OK",
+                        "{\"id\":\"pub-auto-1\",\"state\":\"published\",\"revision\":1}"
+                            .to_string(),
+                    )
+                } else if first_line.starts_with("POST /v1/game-publications/pub-auto-1/unlist ") {
+                    (
+                        "200 OK",
+                        "{\"id\":\"pub-auto-1\",\"state\":\"unlisted\",\"revision\":2}".to_string(),
+                    )
+                } else if first_line.starts_with(
+                    "DELETE /v1/me/games/game-auto-1/saves/checkpoint?expectedRevision=4 ",
+                ) {
+                    (
+                        "200 OK",
+                        "{\"slot\":\"checkpoint\",\"deleted\":true,\"deletedRevision\":4}"
+                            .to_string(),
+                    )
                 } else {
-                    ("200 OK", "{\"items\":[]}".to_string())
-                }
-            } else if first_line.starts_with("POST /v1/games ") {
-                game_created_req.store(true, Ordering::Release);
-                (
-                    "201 Created",
-                    serde_json::json!({
-                        "id": "game-auto-1",
-                        "slug": "sky-blade-bastion",
-                        "title": "浮空刃城：机械龙战",
-                        "summary": "双刀机械龙爽点秒开",
-                        "orientation": "landscape",
-                        "controls": ["touch", "keyboard"],
-                        "state": "active",
-                        "revision": 1,
-                        "publication": null
-                    })
-                    .to_string(),
-                )
-            } else if first_line.starts_with("POST /v1/games/game-auto-1/versions ") {
-                (
-                    "201 Created",
-                    serde_json::json!({
-                        "id": "ver-auto-1",
-                        "revision": 1,
-                        "missingBlobs": missing_req
-                    })
-                    .to_string(),
-                )
-            } else if first_line.starts_with("PUT /v1/games/game-auto-1/versions/ver-auto-1/blobs/")
-            {
-                blob_puts_req.fetch_add(1, Ordering::AcqRel);
-                ("200 OK", "{\"stored\":true}".to_string())
-            } else if first_line.starts_with("POST /v1/games/game-auto-1/versions/ver-auto-1/submit ")
-            {
-                ("200 OK", "{\"id\":\"ver-auto-1\",\"state\":\"pending_review\"}".to_string())
-            } else if first_line.starts_with("GET /v1/games/game-auto-1/versions ") {
-                (
-                    "200 OK",
-                    serde_json::json!({
-                        "items": [{
-                            "id": "ver-auto-1",
-                            "label": "v0.2.0",
-                            "title": "浮空刃城：机械龙战",
-                            "fileCount": 11,
-                            "totalBytes": 4096,
-                            "missingBlobCount": 0,
-                            "state": "approved",
-                            "revision": 3,
-                            "publication": null
-                        }]
-                    })
-                    .to_string(),
-                )
-            } else if first_line.starts_with("POST /v1/game-versions/ver-auto-1/publish ") {
-                (
-                    "200 OK",
-                    "{\"id\":\"pub-auto-1\",\"state\":\"published\",\"revision\":1}".to_string(),
-                )
-            } else if first_line.starts_with("POST /v1/game-publications/pub-auto-1/unlist ") {
-                (
-                    "200 OK",
-                    "{\"id\":\"pub-auto-1\",\"state\":\"unlisted\",\"revision\":2}".to_string(),
-                )
-            } else if first_line
-                .starts_with("DELETE /v1/me/games/game-auto-1/saves/checkpoint?expectedRevision=4 ")
-            {
-                (
-                    "200 OK",
-                    "{\"slot\":\"checkpoint\",\"deleted\":true,\"deletedRevision\":4}".to_string(),
-                )
-            } else {
-                ("404 Not Found", "{\"error\":\"NOT_FOUND\"}".to_string())
-            };
+                    ("404 Not Found", "{\"error\":\"NOT_FOUND\"}".to_string())
+                };
 
-            let resp = format!(
+                let resp = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(resp.as_bytes());
             });
         }
     });
@@ -745,7 +751,10 @@ fn creator_auto_ensure_game_differential_upload_publish_unlist_and_save_delete()
     assert_eq!(receipt.game_id, "game-auto-1");
     assert_eq!(receipt.version_id, "ver-auto-1");
     assert_eq!(receipt.uploaded_blob_count, 4);
-    assert_eq!(receipt.deduplicated_blob_count, packed.unique_blob_count - 4);
+    assert_eq!(
+        receipt.deduplicated_blob_count,
+        packed.unique_blob_count - 4
+    );
     assert_eq!(blob_puts.load(Ordering::Acquire), 4);
     assert_eq!(receipt.state, "pending_review");
 

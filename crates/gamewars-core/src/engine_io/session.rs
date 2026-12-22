@@ -12,6 +12,7 @@ impl GameWarsEngine {
         (
             String,
             String,
+            bool,
             u64,
             Option<String>,
             crate::cloud::GameWarsCloudClient,
@@ -35,9 +36,11 @@ impl GameWarsEngine {
                 "SESSION_AUTH_GENERATION_MISMATCH".into(),
             ));
         }
+        let is_local_pub = ctrl.local_publications.contains(&ticket.publication_id);
         Ok((
             ticket.save_namespace.clone(),
             ticket.game_id.clone(),
+            is_local_pub,
             ticket.auth_generation,
             ctrl.session.as_ref().map(|s| s.access_token.clone()),
             ctrl.api_client.clone(),
@@ -51,7 +54,7 @@ impl GameWarsEngine {
         slot: &str,
         data: serde_json::Value,
     ) -> Result<SaveSlotRecord, EngineError> {
-        let (namespace, game_id, auth_gen, bearer_opt, client) =
+        let (namespace, game_id, _is_local_pub, auth_gen, bearer_opt, client) =
             self.verify_bound_session_ticket(session_id)?;
         self.save_slot_with_bound_auth(
             Some(session_id),
@@ -70,7 +73,7 @@ impl GameWarsEngine {
         session_id: &str,
         slot: &str,
     ) -> Result<Option<SaveSlotRecord>, EngineError> {
-        let (namespace, game_id, auth_gen, bearer_opt, client) =
+        let (namespace, game_id, _is_local_pub, auth_gen, bearer_opt, client) =
             self.verify_bound_session_ticket(session_id)?;
         self.load_slot_with_bound_auth(
             Some(session_id),
@@ -80,7 +83,55 @@ impl GameWarsEngine {
             bearer_opt,
             client,
             slot,
+            true,
         )
+    }
+
+    /// 专供 `gamewars:sdk-hello` 首帧握手使用的本地优先读档：
+    /// 零网络阻塞返回本地持久化存档（<1ms），并在后台异步以 CAS 拉取云端更新，
+    /// 避免慢网/离线时触发 4.5s/6.0s 启动超时看门狗。
+    pub fn load_session_slot_bootstrap(
+        &self,
+        session_id: &str,
+        slot: &str,
+    ) -> Result<Option<SaveSlotRecord>, EngineError> {
+        let (namespace, game_id, is_local_pub, auth_gen, bearer_opt, client) =
+            self.verify_bound_session_ticket(session_id)?;
+        let local = self.load_slot_with_bound_auth(
+            Some(session_id),
+            &namespace,
+            &game_id,
+            auth_gen,
+            None,
+            client.clone(),
+            slot,
+            false,
+        )?;
+        // 远端已上架游戏在已登录状态下，后台静默拉取最新云存档以刷新本地仓，绝不阻塞首帧渲染。
+        if !is_local_pub {
+            if let Some(bearer) = bearer_opt {
+                let engine = self.clone();
+                let sid = session_id.to_string();
+                let ns = namespace;
+                let gid = game_id;
+                let sl = slot.to_string();
+                let _ = std::thread::Builder::new()
+                    .name("gw-save-refresh".into())
+                    .spawn(move || {
+                        let _ = engine.load_slot_with_bound_auth(
+                            Some(&sid),
+                            &ns,
+                            &gid,
+                            auth_gen,
+                            Some(bearer),
+                            client,
+                            &sl,
+                            true,
+                        );
+                    });
+            }
+        }
+        Ok(local)
     }
 
     pub fn save_game_slot(
@@ -224,7 +275,7 @@ impl GameWarsEngine {
             .unwrap_or_else(|| self.control.lock().auth_generation);
         let bearer_opt = sess.map(|(_, tok, _)| tok);
         self.load_slot_with_bound_auth(
-            None, &namespace, game_id, auth_gen, bearer_opt, client, slot,
+            None, &namespace, game_id, auth_gen, bearer_opt, client, slot, true,
         )
     }
 
@@ -238,6 +289,7 @@ impl GameWarsEngine {
         bearer_opt: Option<String>,
         client: crate::cloud::GameWarsCloudClient,
         slot: &str,
+        sync_remote: bool,
     ) -> Result<Option<SaveSlotRecord>, EngineError> {
         let slot_lock = self.saves.slot_mutex(namespace, game_id, slot);
         let local = {
@@ -252,63 +304,65 @@ impl GameWarsEngine {
             None => ExpectedLocalSave::Missing,
         };
 
-        if let Some(bearer) = bearer_opt {
-            if let Ok(remote) = client.pull_cloud_save(&bearer, game_id, slot) {
-                if let Some(sid) = required_session_id {
+        if sync_remote {
+            if let Some(bearer) = bearer_opt {
+                if let Ok(remote) = client.pull_cloud_save(&bearer, game_id, slot) {
+                    if let Some(sid) = required_session_id {
+                        self.verify_bound_session_ticket(sid)?;
+                    } else if self.control.lock().auth_generation != auth_gen {
+                        return Err(EngineError::SessionRevoked(
+                            "AUTH_CHANGED_DURING_CLOUD_LOAD".into(),
+                        ));
+                    }
+                    let local_rev = local.as_ref().map(|l| l.revision).unwrap_or(0);
+                    if remote.revision > local_rev {
+                        if let Some(data) = remote.data {
+                            let authoritative = SaveSlotRecord {
+                                namespace: namespace.to_string(),
+                                game_id: game_id.to_string(),
+                                slot: slot.to_string(),
+                                revision: remote.revision,
+                                local_generation: local
+                                    .as_ref()
+                                    .map(|l| l.local_generation)
+                                    .unwrap_or(0),
+                                sha256: remote.sha256.unwrap_or_default(),
+                                size: remote.size,
+                                client_platform: remote
+                                    .client_platform
+                                    .unwrap_or_else(|| "cloud".to_string()),
+                                updated_at_ms: 0,
+                                dirty_for_cloud: false,
+                                sync_state: SaveSyncState::SyncedCloud,
+                                data,
+                            };
+                            let _guard = slot_lock.lock();
+                            if let Some(sid) = required_session_id {
+                                self.verify_bound_session_ticket(sid)?;
+                            } else if self.control.lock().auth_generation != auth_gen {
+                                return Err(EngineError::SessionRevoked(
+                                    "AUTH_CHANGED_DURING_CLOUD_LOAD".into(),
+                                ));
+                            }
+                            if let Some(applied) = self.saves.apply_remote_authoritative_cas(
+                                &self.storage,
+                                namespace,
+                                expected_local,
+                                authoritative,
+                                false,
+                            )? {
+                                return Ok(Some(applied));
+                            }
+                            return Ok(self.saves.read_save(namespace, game_id, slot)?);
+                        }
+                    }
+                } else if let Some(sid) = required_session_id {
                     self.verify_bound_session_ticket(sid)?;
                 } else if self.control.lock().auth_generation != auth_gen {
                     return Err(EngineError::SessionRevoked(
                         "AUTH_CHANGED_DURING_CLOUD_LOAD".into(),
                     ));
                 }
-                let local_rev = local.as_ref().map(|l| l.revision).unwrap_or(0);
-                if remote.revision > local_rev {
-                    if let Some(data) = remote.data {
-                        let authoritative = SaveSlotRecord {
-                            namespace: namespace.to_string(),
-                            game_id: game_id.to_string(),
-                            slot: slot.to_string(),
-                            revision: remote.revision,
-                            local_generation: local
-                                .as_ref()
-                                .map(|l| l.local_generation)
-                                .unwrap_or(0),
-                            sha256: remote.sha256.unwrap_or_default(),
-                            size: remote.size,
-                            client_platform: remote
-                                .client_platform
-                                .unwrap_or_else(|| "cloud".to_string()),
-                            updated_at_ms: 0,
-                            dirty_for_cloud: false,
-                            sync_state: SaveSyncState::SyncedCloud,
-                            data,
-                        };
-                        let _guard = slot_lock.lock();
-                        if let Some(sid) = required_session_id {
-                            self.verify_bound_session_ticket(sid)?;
-                        } else if self.control.lock().auth_generation != auth_gen {
-                            return Err(EngineError::SessionRevoked(
-                                "AUTH_CHANGED_DURING_CLOUD_LOAD".into(),
-                            ));
-                        }
-                        if let Some(applied) = self.saves.apply_remote_authoritative_cas(
-                            &self.storage,
-                            namespace,
-                            expected_local,
-                            authoritative,
-                            false,
-                        )? {
-                            return Ok(Some(applied));
-                        }
-                        return Ok(self.saves.read_save(namespace, game_id, slot)?);
-                    }
-                }
-            } else if let Some(sid) = required_session_id {
-                self.verify_bound_session_ticket(sid)?;
-            } else if self.control.lock().auth_generation != auth_gen {
-                return Err(EngineError::SessionRevoked(
-                    "AUTH_CHANGED_DURING_CLOUD_LOAD".into(),
-                ));
             }
         }
         if let Some(sid) = required_session_id {
@@ -323,12 +377,12 @@ impl GameWarsEngine {
     }
 
     pub fn list_session_saves(&self, session_id: &str) -> Result<Vec<SaveSlotRecord>, EngineError> {
-        let (namespace, game_id, _, _, _) = self.verify_bound_session_ticket(session_id)?;
+        let (namespace, game_id, _, _, _, _) = self.verify_bound_session_ticket(session_id)?;
         Ok(self.saves.list_saves(&namespace, &game_id)?)
     }
 
     pub fn delete_session_slot(&self, session_id: &str, slot: &str) -> Result<bool, EngineError> {
-        let (namespace, game_id, auth_gen, bearer_opt, client) =
+        let (namespace, game_id, _, auth_gen, bearer_opt, client) =
             self.verify_bound_session_ticket(session_id)?;
         self.delete_slot_with_bound_auth(
             Some(session_id),

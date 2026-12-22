@@ -86,15 +86,20 @@ internal class VfsSource(
         return Frame(data)
     }
 
-    private fun openFirstWindow(range: String): Frame {
+    private fun openFirstWindow(range: String, ifNoneMatch: String): Frame {
         checkActive()
-        val data = GameWarsCoreJni.nativeVfsOpenFirstWindow(handle, publicationId, path, range)
-            ?: throw IOException("VFS unavailable")
+        val data = if (ifNoneMatch.isBlank()) {
+            GameWarsCoreJni.nativeVfsOpenFirstWindow(handle, publicationId, path, range)
+        } else {
+            GameWarsCoreJni.nativeVfsOpenFirstWindowConditional(
+                handle, publicationId, path, range, ifNoneMatch,
+            )
+        } ?: throw IOException("VFS unavailable")
         checkActive()
         return Frame(data)
     }
 
-    fun open(range: String = "", head: Boolean = false): VfsResource {
+    fun open(range: String = "", head: Boolean = false, ifNoneMatch: String = ""): VfsResource {
         val full = range.isBlank()
         if (head) {
             val header = request(range, true)
@@ -103,9 +108,9 @@ internal class VfsSource(
             val span = if (full) 0L until header.total else header.span()
             return header.empty(span.last - span.first + 1)
         }
-        // 普通 GET 与显式 Range 均在单次 JNI 内完成解析并带回上限 256 KiB 的首窗正文。
-        val first = openFirstWindow(range)
-        if (first.status >= 400) return first.empty()
+        // 普通 GET 与显式 Range 均在单次 JNI 内完成解析并支持 If-None-Match 304 零读盘快路径。
+        val first = openFirstWindow(range, if (full) ifNoneMatch else "")
+        if (first.status == 304 || first.status >= 400) return first.empty()
         requireFrame(first.status == if (full) 200 else 206)
         val span = if (full) 0L until first.total else first.span()
         val length = span.last - span.first + 1
