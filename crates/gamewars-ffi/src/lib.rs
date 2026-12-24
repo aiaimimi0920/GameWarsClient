@@ -2,6 +2,14 @@ pub mod c_api;
 pub mod jni_api;
 pub mod registry;
 
+// C 和 JNI 共用与 FfiOk 相同的信封；result 始终来自引擎的类型化 JSON 编码。
+fn status_payload(engine: &gamewars_core::engine::GameWarsEngine) -> String {
+    match engine.ipc_status_json() {
+        Ok(status) => format!(r#"{{"ok":true,"result":{status}}}"#),
+        Err(_) => r#"{"ok":false,"error":"SERIALIZE_FAILED"}"#.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::c_api::{
@@ -65,6 +73,17 @@ mod tests {
                 .unwrap()
                 .is_empty());
             gamewars_string_free(play_ptr);
+
+            let status_ptr = gamewars_engine_status_json(handle);
+            let status: serde_json::Value =
+                serde_json::from_slice(CStr::from_ptr(status_ptr).to_bytes()).unwrap();
+            gamewars_string_free(status_ptr);
+            assert_eq!(status["ok"], true);
+            assert_eq!(
+                status["result"]["catalog"][0]["publicationId"],
+                "local-neon-drift-circuit"
+            );
+            assert_eq!(status["result"]["feed"], play_val["result"]);
 
             let pub_c = CString::new("local-neon-drift-circuit").unwrap();
             let path_c = CString::new("index.html").unwrap();

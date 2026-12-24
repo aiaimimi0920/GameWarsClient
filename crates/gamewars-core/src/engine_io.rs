@@ -1,93 +1,28 @@
 //! VFS 数据面：锁外读盘与回源、条件协商和交付前代际校验。
+mod capture;
+mod delivery;
+mod flight;
+mod range;
 mod session;
+
+pub use range::parse_single_http_range;
 
 use crate::cloud::CloudError;
 use crate::engine::{EngineError, GameWarsEngine};
-use crate::manifest::{content_type_for_path, is_hex64, is_safe_relative_path, is_valid_object_id};
+use crate::manifest::{content_type_for_path, is_hex64};
 use crate::storage::StorageError;
-use parking_lot::Mutex;
+use capture::{CapturedBody, RangeTeeWriter};
+use delivery::Delivery;
+pub(crate) use flight::AssetFlight;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 const P0_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
-const COLD_TEE_MAX_BYTES: usize = 512 * 1024;
-
-/// 写入临时文件时同步捕获小体积目标区间字节，避免冷回源提交后立即再次 `open + fstat + read`。
-struct RangeTeeWriter<W: Write> {
-    inner: W,
-    written: u64,
-    capture_start: u64,
-    capture_end_exclusive: u64,
-    captured: Vec<u8>,
-}
-
-impl<W: Write> RangeTeeWriter<W> {
-    fn new(inner: W, capture_range: Option<(u64, u64)>) -> Self {
-        let (capture_start, capture_end_exclusive, cap) = match capture_range {
-            Some((start, end_inclusive)) => {
-                let len = end_inclusive.saturating_sub(start).saturating_add(1);
-                if len <= COLD_TEE_MAX_BYTES as u64 {
-                    (start, end_inclusive.saturating_add(1), len as usize)
-                } else {
-                    (0, 0, 0)
-                }
-            }
-            None => (0, COLD_TEE_MAX_BYTES as u64, 0),
-        };
-        Self {
-            inner,
-            written: 0,
-            capture_start,
-            capture_end_exclusive,
-            captured: Vec::with_capacity(cap.min(64 * 1024)),
-        }
-    }
-
-    fn take_if_complete(self, range: Option<(u64, u64)>, total: u64) -> Option<Vec<u8>> {
-        if self.capture_end_exclusive == 0 {
-            return None;
-        }
-        match range {
-            Some((start, end_inclusive)) => {
-                let clamped_end = end_inclusive.min(total.saturating_sub(1));
-                let expected = clamped_end.saturating_sub(start).saturating_add(1) as usize;
-                (self.capture_start == start
-                    && self.capture_end_exclusive >= clamped_end.saturating_add(1)
-                    && self.captured.len() == expected)
-                    .then_some(self.captured)
-            }
-            None => (total <= COLD_TEE_MAX_BYTES as u64 && self.captured.len() as u64 == total)
-                .then_some(self.captured),
-        }
-    }
-}
-
-impl<W: Write> Write for RangeTeeWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        if n > 0 && self.capture_end_exclusive > self.capture_start {
-            let chunk_start = self.written;
-            let chunk_end = chunk_start.saturating_add(n as u64);
-            let lo = chunk_start.max(self.capture_start);
-            let hi = chunk_end.min(self.capture_end_exclusive);
-            if lo < hi {
-                let from = (lo - chunk_start) as usize;
-                let to = (hi - chunk_start) as usize;
-                self.captured.extend_from_slice(&buf[from..to]);
-            }
-        }
-        self.written = self.written.saturating_add(n as u64);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
+const FIRST_WINDOW_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,7 +72,7 @@ impl RequestOptions<'_> {
         // Android 帧头保留请求的完整区间，正文只取首窗；续窗仍逐次校验身份与长度。
         let read_range = if self.first_window && size > 0 {
             let (start, end) = range.unwrap_or((0, size - 1));
-            Some((start, end.min(start.saturating_add(256 * 1024 - 1))))
+            Some((start, end.min(start.saturating_add(FIRST_WINDOW_BYTES - 1))))
         } else {
             range
         };
@@ -179,68 +114,7 @@ impl ReadPlan {
     }
 }
 
-pub fn parse_single_http_range(
-    header: Option<&str>,
-    total_size: u64,
-) -> Result<Option<(u64, u64)>, EngineError> {
-    let Some(raw) = header else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let Some(spec) = trimmed.strip_prefix("bytes=") else {
-        return Err(EngineError::RangeNotSatisfiable { total_size });
-    };
-    if spec.contains(',') || total_size == 0 {
-        return Err(EngineError::RangeNotSatisfiable { total_size });
-    }
-    let Some((left, right)) = spec.split_once('-') else {
-        return Err(EngineError::RangeNotSatisfiable { total_size });
-    };
-    if left.is_empty() {
-        let suffix: u64 = right
-            .parse()
-            .map_err(|_| EngineError::RangeNotSatisfiable { total_size })?;
-        if suffix == 0 {
-            return Err(EngineError::RangeNotSatisfiable { total_size });
-        }
-        let start = total_size.saturating_sub(suffix);
-        Ok(Some((start, total_size - 1)))
-    } else {
-        let start: u64 = left
-            .parse()
-            .map_err(|_| EngineError::RangeNotSatisfiable { total_size })?;
-        if start >= total_size {
-            return Err(EngineError::RangeNotSatisfiable { total_size });
-        }
-        let end: u64 = if right.is_empty() {
-            total_size - 1
-        } else {
-            let parsed_end = right
-                .parse::<u64>()
-                .map_err(|_| EngineError::RangeNotSatisfiable { total_size })?;
-            if parsed_end < start {
-                return Err(EngineError::RangeNotSatisfiable { total_size });
-            }
-            parsed_end.min(total_size - 1)
-        };
-        Ok(Some((start, end)))
-    }
-}
-
 impl GameWarsEngine {
-    fn single_flight_mutex(&self, key: &str) -> Arc<Mutex<()>> {
-        let mut map = self.inflight_fetches.lock();
-        if map.len() > 1024 {
-            map.retain(|_, v| Arc::strong_count(v) > 1);
-        }
-        map.entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    }
-
     pub fn vfs_resolve(
         &self,
         publication_id: &str,
@@ -354,75 +228,82 @@ impl GameWarsEngine {
         rel_path: &str,
         options: RequestOptions<'_>,
     ) -> Result<VfsResponse, EngineError> {
-        if !is_valid_object_id(publication_id) {
-            return Err(EngineError::InvalidInput(publication_id.to_string()));
-        }
-        let clean_path = rel_path.trim_start_matches('/');
-        if !is_safe_relative_path(clean_path) {
-            return Err(EngineError::InvalidInput(clean_path.to_string()));
-        }
-        let (known_entry, trusted_manifest, feed_gen, epoch) = {
-            let ctrl = self.control.lock();
-            if ctrl.revoked_publications.contains(publication_id) {
-                return Err(EngineError::PublicationRevoked(publication_id.to_string()));
-            }
-            let reg = ctrl.manifests.get(publication_id);
-            if options.require_authorized
-                && reg.is_none()
-                && !ctrl.feed.has_publication(publication_id)
-            {
-                return Err(EngineError::UnauthorizedPublication(publication_id.into()));
-            }
-            (
-                reg.and_then(|m| m.files.get(clean_path)).cloned(),
-                reg.is_some_and(|m| m.trusted_manifest),
-                ctrl.feed_generation,
-                self.delivery_epoch.load(Ordering::Relaxed),
-            )
-        };
-        let validate = |ctrl: &crate::engine::ControlState| -> Result<(), EngineError> {
-            if ctrl.revoked_publications.contains(publication_id) {
-                return Err(EngineError::PublicationRevoked(publication_id.to_string()));
-            }
-            // 切换源地址也递增 feed_generation，不能把旧请求转发给新源。
-            if ctrl.feed_generation != feed_gen {
-                return Err(EngineError::SessionRevoked(
-                    "VFS_SUPERSEDED_BY_FEED_OR_ORIGIN_CHANGE".into(),
-                ));
-            }
-            Ok(())
-        };
-        let verify_still_deliverable = || {
-            if self.delivery_epoch.load(Ordering::Acquire) == epoch {
-                Ok(())
-            } else {
-                validate(&self.control.lock())
-            }
-        };
-        let cached = |sha: &str| -> Result<Option<VfsResponse>, EngineError> {
+        let delivery = self.delivery(publication_id, rel_path, options.require_authorized)?;
+        self.resolve_delivery(delivery, options)
+    }
+
+    fn resolve_delivery(
+        &self,
+        delivery: Delivery<'_>,
+        options: RequestOptions<'_>,
+    ) -> Result<VfsResponse, EngineError> {
+        let Delivery {
+            clean_path,
+            known_entry,
+            trusted_manifest,
+            guard: delivery,
+        } = delivery;
+        let publication_id = delivery.publication_id;
+        let feed_gen = delivery.feed_gen;
+        let epoch = delivery.epoch;
+        let verify_still_deliverable = || delivery.verify(self);
+        let cached = |sha: &str,
+                      joined: Option<Arc<CapturedBody>>|
+         -> Result<Option<VfsResponse>, EngineError> {
             let Some(blob) = self.storage.indexed_blob(sha) else {
                 return Ok(None);
             };
             let plan = options.plan(sha, blob.size())?;
-            let Some((bytes, total)) = (match blob.read(plan.read_range, plan.metadata_only) {
-                Ok(res) => res,
-                Err(StorageError::RangeNotSatisfiable { total_size }) => {
-                    return Err(EngineError::RangeNotSatisfiable { total_size });
-                }
-                Err(_) => None,
-            }) else {
+            // 可信清单与磁盘索引一致时，HEAD/304 只需索引元数据。预热必须检查文件仍在。
+            let trusted_match = || {
+                trusted_manifest
+                    && known_entry.as_ref().is_some_and(|(known, size)| {
+                        known.as_ref() == sha && *size == Some(blob.size())
+                    })
+            };
+            if (options.head || plan.not_modified) && trusted_match() {
+                blob.touch();
+                verify_still_deliverable()?;
+                return Ok(Some(plan.response(
+                    sha,
+                    clean_path,
+                    blob.size(),
+                    true,
+                    Vec::new(),
+                )));
+            }
+            // 等待者只复用已提交的可信窗口，仍检查文件存在和大小，不共享发布授权或响应头。
+            let shared = joined
+                .filter(|_| !plan.metadata_only && trusted_match())
+                .and_then(|window| window.read(plan.read_range, blob.size()));
+            let Some((bytes, total)) =
+                (match blob.read(plan.read_range, plan.metadata_only || shared.is_some()) {
+                    Ok(res) => res,
+                    Err(StorageError::RangeNotSatisfiable { total_size }) => {
+                        return Err(EngineError::RangeNotSatisfiable { total_size });
+                    }
+                    Err(_) => None,
+                })
+            else {
                 return Ok(None);
             };
             verify_still_deliverable()?;
-            Ok(Some(plan.response(sha, clean_path, total, true, bytes)))
+            Ok(Some(plan.response(
+                sha,
+                clean_path,
+                total,
+                true,
+                shared.unwrap_or(bytes),
+            )))
         };
+        let mut cold_plan = None;
         if let Some((sha, known_size)) = &known_entry {
             if !is_hex64(sha) {
                 return Err(EngineError::IntegrityViolation(format!(
                     "{clean_path}: invalid manifest sha256"
                 )));
             }
-            if let Some(hit) = cached(sha)? {
+            if let Some(hit) = cached(sha, None)? {
                 return Ok(hit);
             }
             if trusted_manifest {
@@ -432,6 +313,7 @@ impl GameWarsEngine {
                     if options.head || plan.not_modified {
                         return Ok(plan.response(sha, clean_path, total, false, Vec::new()));
                     }
+                    cold_plan = Some((plan, total));
                 }
             }
         } else if trusted_manifest {
@@ -440,35 +322,48 @@ impl GameWarsEngine {
             )));
         }
 
+        // 只有可信清单按内容合并；等待者仍须复核自己的发布状态。
         let flight_key = match &known_entry {
+            Some((sha, Some(size))) if trusted_manifest => {
+                AssetFlight::blob_key(feed_gen, *size, sha)
+            }
             Some((sha, _)) => format!("{publication_id}:sha:{sha}"),
             None => format!("{publication_id}:path:{clean_path}"),
         };
-        let flight_lock = self.single_flight_mutex(&flight_key);
-        let _flight_guard = flight_lock.lock();
-        let (recheck_sha, client) = {
+        let flight = self.asset_flight(flight_key);
+        let recheck = || -> Result<_, EngineError> {
             let ctrl = self.control.lock();
-            validate(&ctrl)?;
-            (
+            delivery.validate(&ctrl)?;
+            Ok((
                 ctrl.manifests
                     .get(publication_id)
-                    .and_then(|m| m.files.get(clean_path))
+                    .and_then(|m| m.get(clean_path))
                     .map(|(s, _)| s.clone()),
                 ctrl.api_client.clone(),
-            )
+            ))
         };
+        let foreground = options.prewarm.is_none();
+        let guard = match flight.enter(foreground) {
+            flight::Admission::Exclusive(guard) => guard,
+            flight::Admission::Shared(window) => {
+                if let Some(sha) = recheck()?.0 {
+                    if let Some(hit) = cached(&sha, Some(window))? {
+                        return Ok(hit);
+                    }
+                }
+                // 快照交接后文件可能被逐出。只重入一次，独占复查后才允许重新回源。
+                flight.acquire(foreground)
+            }
+        };
+        let (recheck_sha, client) = recheck()?;
         if let Some(sha) = recheck_sha.as_deref() {
-            if let Some(hit) = cached(sha)? {
+            if let Some(hit) = cached(sha, None)? {
                 return Ok(hit);
             }
         }
 
         let _p0_permit = if let Some(generation) = options.prewarm {
-            let sched = self.scheduler.lock();
-            if self.is_play_io_locked()
-                || sched.is_play_mode_locked()
-                || generation != sched.background_generation()
-            {
+            if self.active_prewarm_generation() != Some(generation) {
                 return Err(EngineError::SessionRevoked("PREWARM_SUPERSEDED".into()));
             }
             None
@@ -496,41 +391,36 @@ impl GameWarsEngine {
         let tmp_path = self.storage.next_unique_tmp_path("net");
         let tmp_file = File::create(&tmp_path)
             .map_err(|e| EngineError::Storage(StorageError::Io(e.to_string())))?;
-        let tee_capture = if options.head || options.prewarm.is_some() {
-            Some((0u64, 0u64)) // 禁用捕获
-        } else if options.first_window && options.range.is_none() {
-            Some((0, 256 * 1024 - 1))
-        } else if options.range.is_none() {
-            None // 小文件（<= 512 KiB）顺带内存捕获
-        } else {
-            Some((0u64, 0u64)) // 显式 Range 依赖 total_size，落盘后再按精确区间读
-        };
-        let mut tee_writer = if tee_capture == Some((0, 0)) {
-            RangeTeeWriter {
-                inner: BufWriter::with_capacity(256 * 1024, tmp_file),
-                written: 0,
-                capture_start: 0,
-                capture_end_exclusive: 0,
-                captured: Vec::new(),
-            }
-        } else {
-            RangeTeeWriter::new(BufWriter::with_capacity(256 * 1024, tmp_file), tee_capture)
-        };
+        let mut tee_writer = RangeTeeWriter::new(tmp_file, &options, cold_plan.as_ref());
+        let mut download_generation = options.prewarm;
         let fetch_res =
-            client.fetch_published_file_to_writer(publication_id, clean_path, &mut tee_writer);
-        let flush_res = tee_writer.flush();
+            client.fetch_asset_checked(publication_id, clean_path, &mut tee_writer, || {
+                // 前台等待者可以接管预热，但不能延长已下架或已切源的下载。
+                verify_still_deliverable()?;
+                if let Some(generation) = &mut download_generation {
+                    if !flight.has_foreground_waiter() {
+                        self.check_prewarm_download(
+                            generation,
+                            feed_gen,
+                            publication_id,
+                            clean_path,
+                        )?;
+                    }
+                }
+                Ok(())
+            });
 
         let (sha, total, upstream_sha) = match fetch_res {
             Ok(res) => {
-                if let Err(e) = flush_res {
-                    drop(tee_writer);
+                if let Err(e) = tee_writer.flush() {
+                    tee_writer.discard();
                     let _ = fs::remove_file(&tmp_path);
                     return Err(EngineError::Storage(StorageError::Io(e.to_string())));
                 }
                 res
             }
-            Err(CloudError::PublicationRevoked(reason)) => {
-                drop(tee_writer);
+            Err(EngineError::Cloud(CloudError::PublicationRevoked(reason))) => {
+                tee_writer.discard();
                 let _ = fs::remove_file(&tmp_path);
                 self.evict_unlisted_publication_if_generation(
                     publication_id,
@@ -540,38 +430,22 @@ impl GameWarsEngine {
                 verify_still_deliverable()?;
                 return Err(EngineError::PublicationRevoked(reason));
             }
-            Err(CloudError::AssetNotFound(msg)) => {
-                drop(tee_writer);
+            Err(EngineError::Cloud(CloudError::AssetNotFound(msg))) => {
+                tee_writer.discard();
                 let _ = fs::remove_file(&tmp_path);
                 return Err(EngineError::NotFound(msg));
             }
             Err(err) => {
-                drop(tee_writer);
+                tee_writer.discard();
                 let _ = fs::remove_file(&tmp_path);
-                return Err(EngineError::Cloud(err));
+                return Err(err);
             }
         };
-        // 关闭 BufWriter 句柄再重命名，但保留已捕获的内存切片，免除落盘后的二次 open+read。
-        let captured_body = {
-            let RangeTeeWriter {
-                inner,
-                capture_start,
-                capture_end_exclusive,
-                captured,
-                ..
-            } = tee_writer;
-            drop(inner);
-            RangeTeeWriter {
-                inner: std::io::sink(),
-                written: total,
-                capture_start,
-                capture_end_exclusive,
-                captured,
-            }
-        };
+        // 关闭文件句柄再重命名；窗口必须等整块摘要、长度和交付代际校验通过后才能返回。
+        let captured_body = tee_writer.finish();
 
         if let Some((ref expected_sha, expected_size)) = known_entry {
-            if &sha != expected_sha {
+            if sha != expected_sha.as_ref() {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(EngineError::IntegrityViolation(format!(
                     "{clean_path}: expected sha {expected_sha}, got {sha}"
@@ -603,18 +477,19 @@ impl GameWarsEngine {
             .commit_verified_tmp_file(&tmp_path, &sha, total, Some(publication_id))?;
         {
             let mut ctrl = self.control.lock();
-            validate(&ctrl)?;
+            delivery.validate(&ctrl)?;
             ctrl.manifests
                 .entry(publication_id.to_string())
                 .or_default()
-                .files
-                .insert(clean_path.to_string(), (sha.clone(), Some(total)));
+                .record_verified(clean_path, &sha, total);
         }
-        // 已提交块与清单，立即释放单飞锁与 P0 网络名额，让同块等待者第一时间走本地热读。
-        drop(_flight_guard);
         drop(_p0_permit);
+        let captured_body = guard.finish(captured_body, cold_plan.is_some());
 
-        let plan = options.plan(&sha, total)?;
+        let plan = match cold_plan {
+            Some((plan, _)) => plan,
+            None => options.plan(&sha, total)?,
+        };
         let body = if plan.metadata_only {
             Vec::new()
         } else if let Some(mem_bytes) = captured_body.take_if_complete(plan.read_range, total) {

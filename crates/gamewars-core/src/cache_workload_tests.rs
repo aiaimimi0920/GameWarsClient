@@ -8,6 +8,124 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 #[test]
+fn first_play_after_entry_prewarm_workload() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = GameWarsEngine::new(dir.path(), 32 << 20, "test", None).unwrap();
+    let sample =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/sky-blade-bastion");
+    let game = engine.import_local_sample_dir(&sample).unwrap();
+    let id = &game.publication_id;
+    let (sha, size) = engine.control.lock().manifests[id]
+        .get(&game.entry_path)
+        .unwrap()
+        .clone();
+    let mut warm = std::time::Duration::ZERO;
+    let mut enter = std::time::Duration::ZERO;
+    for _ in 0..24 {
+        let files = (0..511)
+            .map(|i| (format!("{i}.bin"), (format!("{i:064x}"), Some(4))))
+            .chain([(game.entry_path.clone(), (sha.to_string(), size))]);
+        let registered = RegisteredGameFiles::trusted(files);
+        engine
+            .control
+            .lock()
+            .manifests
+            .insert(id.clone(), registered);
+        engine.load_feed_items(vec![game.clone()]);
+        let start = Instant::now();
+        assert_eq!(engine.prewarm_step(1), 1);
+        warm += start.elapsed();
+        assert_eq!(engine.storage.stats(0).pinned_blob_count, 0);
+        let start = Instant::now();
+        assert!(engine.enter_play(false).active_ticket.is_some());
+        enter += start.elapsed();
+        assert_eq!(engine.storage.stats(0).pinned_blob_count, 512);
+        engine.exit_play_to_feed();
+    }
+    eprintln!("512 unique hashes x 24: warm={warm:?}, first_enter={enter:?}");
+}
+
+#[test]
+fn large_manifest_play_workload() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = GameWarsEngine::new(dir.path(), 32 << 20, "test", None).unwrap();
+    let sample =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/sky-blade-bastion");
+    let game = engine.import_local_sample_dir(&sample).unwrap();
+    let publication = game.publication_id;
+    let mut files = (0..4096)
+        .map(|i| (format!("{i}.bin"), (format!("{i:064x}"), Some(4))))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    files.insert("alias.bin".into(), (format!("{:064x}", 1), Some(4)));
+    engine
+        .control
+        .lock()
+        .manifests
+        .insert(publication.clone(), RegisteredGameFiles::trusted(files));
+    let mut enter = std::time::Duration::ZERO;
+    let mut exit = std::time::Duration::ZERO;
+    for run in 0..=64 {
+        let start = Instant::now();
+        assert!(engine.enter_play(false).active_ticket.is_some());
+        if run > 0 {
+            enter += start.elapsed();
+        }
+        assert_eq!(engine.storage.stats(0).pinned_blob_count, 4096);
+        let start = Instant::now();
+        engine.exit_play_to_feed();
+        if run > 0 {
+            exit += start.elapsed();
+        }
+        assert_eq!(engine.storage.stats(0).pinned_blob_count, 0);
+    }
+    eprintln!("4096 unique hashes x 64: enter={enter:?}, exit={exit:?}");
+    let body = b"resident";
+    let sha = hex::encode(Sha256::digest(body));
+    engine.storage.put_blob_verified(&sha, body, None).unwrap();
+    let extra = b"newly fetched";
+    let extra_sha = hex::encode(Sha256::digest(extra));
+    {
+        let mut ctrl = engine.control.lock();
+        let reg = ctrl.manifests.get_mut(&publication).unwrap();
+        reg.record_verified("new.bin", &sha, body.len() as u64);
+    }
+    engine.enter_play(false);
+    assert_eq!(engine.storage.stats(0).pinned_blob_count, 4097);
+    engine
+        .storage
+        .pin_blob_if_active_publication("another", &extra_sha);
+    assert_eq!(engine.storage.stats(0).pinned_blob_count, 4097);
+    engine
+        .storage
+        .put_blob_verified(&extra_sha, extra, Some(&publication))
+        .unwrap();
+    assert_eq!(engine.storage.stats(0).pinned_blob_count, 4098);
+    engine.storage.clear_evictable_blobs().unwrap();
+    assert!(engine.storage.has_blob(&sha) && engine.storage.has_blob(&extra_sha));
+    engine.exit_play_to_feed();
+    engine.enter_play(false);
+    assert_eq!(
+        engine.storage.stats(0).pinned_blob_count,
+        4097,
+        "额外补锁不得污染清单"
+    );
+    engine.exit_play_to_feed();
+    engine.control.lock().manifests.insert(
+        publication,
+        RegisteredGameFiles::trusted([(
+            "other.bin".into(),
+            (extra_sha.clone(), Some(extra.len() as u64)),
+        )]),
+    );
+    engine.enter_play(false);
+    assert_eq!(engine.storage.stats(0).pinned_blob_count, 1);
+    engine.storage.clear_evictable_blobs().unwrap();
+    assert!(!engine.storage.has_blob(&sha) && engine.storage.has_blob(&extra_sha));
+    engine.exit_play_to_feed();
+    assert_eq!(engine.storage.clear_evictable_blobs().unwrap(), 1);
+}
+
+#[test]
 fn cache_workload() {
     let dir = tempfile::tempdir().unwrap();
     let engine = GameWarsEngine::new(dir.path(), 16 << 20, "test", None).unwrap();
@@ -17,10 +135,7 @@ fn cache_workload() {
     engine.storage.put_blob_verified(&sha, &data, None).unwrap();
     engine.control.lock().manifests.insert(
         "pub-test".into(),
-        RegisteredGameFiles {
-            trusted_manifest: true,
-            files: [("asset.bin".into(), (sha, Some(4096)))].into(),
-        },
+        RegisteredGameFiles::trusted([("asset.bin".into(), (sha, Some(4096)))]),
     );
 
     let start = Instant::now();
@@ -109,10 +224,7 @@ fn conditional_negotiation_and_android_first_window_enforce_exact_bounds() {
     // 未落盘但有可信清单时，匹配 ETag 直接走 MANIFEST 304 零回源
     engine.control.lock().manifests.insert(
         "pub-cond".into(),
-        RegisteredGameFiles {
-            trusted_manifest: true,
-            files: [("big.bin".into(), (sha.clone(), Some(total as u64)))].into(),
-        },
+        RegisteredGameFiles::trusted([("big.bin".into(), (sha.clone(), Some(total as u64)))]),
     );
     let manifest_304 = engine
         .vfs_resolve_authorized(

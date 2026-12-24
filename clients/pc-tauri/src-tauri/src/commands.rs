@@ -3,7 +3,7 @@
 //! - 所有磁盘打包、回源同步与网络 I/O 统一卸载至 `spawn_blocking`，保证主壳 UI 与 VFS 零抢占。
 
 use gamewars_core::cloud::UploadVersionReceipt;
-use gamewars_core::engine::{EngineStatusSnapshot, GameWarsEngine};
+use gamewars_core::engine::{GameWarsEngine, IpcStatusSnapshot};
 use gamewars_core::feed::{FeedSnapshot, StageState};
 use gamewars_core::manifest::{pack_game_directory, PackedGameBundle};
 use gamewars_core::social::SocialRequest;
@@ -53,13 +53,37 @@ where
         .map_err(|e| format!("TASK_JOIN_ERROR:{e}"))?
 }
 
+fn status_response(engine: &GameWarsEngine) -> Result<tauri::ipc::Response, String> {
+    json_response(engine.ipc_status_json())
+}
+
+fn json_response(json: serde_json::Result<String>) -> Result<tauri::ipc::Response, String> {
+    json.map(tauri::ipc::Response::new)
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn status_response_is_a_json_object_not_an_encoded_string() {
+    use tauri::ipc::{InvokeResponseBody, IpcResponse};
+    let data = tempfile::tempdir().unwrap();
+    let engine = GameWarsEngine::new(data.path(), 64 << 20, "pc", None).unwrap();
+    let response = status_response(&engine).unwrap().body().unwrap();
+    let InvokeResponseBody::Json(json) = response else {
+        panic!("expected JSON");
+    };
+    assert_eq!(
+        json,
+        serde_json::to_string(&engine.status_snapshot()).unwrap()
+    );
+}
+
 #[tauri::command]
 pub fn gamewars_get_status(
     webview: Webview,
     state: State<'_, DesktopAppState>,
-) -> Result<EngineStatusSnapshot, String> {
+) -> Result<tauri::ipc::Response, String> {
     ensure_main_shell_caller(&webview)?;
-    Ok(state.engine.status_snapshot())
+    status_response(&state.engine)
 }
 
 #[tauri::command]
@@ -76,13 +100,13 @@ pub fn gamewars_set_api_origin(
     webview: Webview,
     state: State<'_, DesktopAppState>,
     origin: String,
-) -> Result<EngineStatusSnapshot, String> {
+) -> Result<tauri::ipc::Response, String> {
     ensure_main_shell_caller(&webview)?;
     state
         .engine
         .set_api_origin(origin)
         .map_err(|e| e.to_string())?;
-    Ok(state.engine.status_snapshot())
+    status_response(&state.engine)
 }
 
 #[tauri::command]
@@ -106,14 +130,14 @@ pub async fn gamewars_import_local_sample(
     webview: Webview,
     state: State<'_, DesktopAppState>,
     sample_dir: String,
-) -> Result<EngineStatusSnapshot, String> {
+) -> Result<tauri::ipc::Response, String> {
     ensure_main_shell_caller(&webview)?;
     let engine = state.engine.clone();
     run_blocking(move || {
         engine
             .import_local_sample_dir(&PathBuf::from(sample_dir))
             .map_err(|e| e.to_string())?;
-        Ok(engine.status_snapshot())
+        status_response(&engine)
     })
     .await
 }
@@ -153,10 +177,9 @@ pub fn gamewars_enter_play(
     webview: Webview,
     state: State<'_, DesktopAppState>,
     full_campaign: bool,
-) -> Result<EngineStatusSnapshot, String> {
+) -> Result<tauri::ipc::Response, String> {
     ensure_main_shell_caller(&webview)?;
-    state.engine.enter_play(full_campaign);
-    Ok(state.engine.status_snapshot())
+    json_response(state.engine.enter_play_status_json(full_campaign))
 }
 
 #[tauri::command]
@@ -185,10 +208,9 @@ pub fn gamewars_exit_play(
     webview: Webview,
     state: State<'_, DesktopAppState>,
     session_id: Option<String>,
-) -> Result<EngineStatusSnapshot, String> {
+) -> Result<tauri::ipc::Response, String> {
     ensure_main_shell_caller(&webview)?;
-    state.engine.exit_play_session(session_id.as_deref());
-    Ok(state.engine.status_snapshot())
+    json_response(state.engine.exit_play_status_json(session_id.as_deref()))
 }
 
 #[tauri::command]
@@ -325,12 +347,12 @@ pub async fn gamewars_request_social(
 pub async fn gamewars_clear_blob_cache(
     webview: Webview,
     state: State<'_, DesktopAppState>,
-) -> Result<(usize, EngineStatusSnapshot), String> {
+) -> Result<(usize, IpcStatusSnapshot), String> {
     ensure_main_shell_caller(&webview)?;
     let engine = state.engine.clone();
     run_blocking(move || {
         let removed = engine.clear_evictable_cache().map_err(|e| e.to_string())?;
-        Ok((removed, engine.status_snapshot()))
+        Ok((removed, engine.ipc_status_snapshot()))
     })
     .await
 }
@@ -340,7 +362,7 @@ pub async fn gamewars_set_cache_quota_gb(
     webview: Webview,
     state: State<'_, DesktopAppState>,
     quota_gb: u64,
-) -> Result<EngineStatusSnapshot, String> {
+) -> Result<tauri::ipc::Response, String> {
     ensure_main_shell_caller(&webview)?;
     let engine = state.engine.clone();
     run_blocking(move || {
@@ -348,7 +370,7 @@ pub async fn gamewars_set_cache_quota_gb(
         engine
             .set_cache_quota_bytes(bytes)
             .map_err(|e| e.to_string())?;
-        Ok(engine.status_snapshot())
+        status_response(&engine)
     })
     .await
 }
@@ -359,14 +381,14 @@ pub async fn gamewars_set_bearer_token(
     state: State<'_, DesktopAppState>,
     token: String,
     verify_remote: bool,
-) -> Result<EngineStatusSnapshot, String> {
+) -> Result<tauri::ipc::Response, String> {
     ensure_main_shell_caller(&webview)?;
     let engine = state.engine.clone();
     run_blocking(move || {
         engine
             .set_bearer_token(token, verify_remote)
             .map_err(|e| e.to_string())?;
-        Ok(engine.status_snapshot())
+        status_response(&engine)
     })
     .await
 }
@@ -390,14 +412,14 @@ pub async fn gamewars_complete_oauth(
     webview: Webview,
     state: State<'_, DesktopAppState>,
     callback_url: String,
-) -> Result<EngineStatusSnapshot, String> {
+) -> Result<tauri::ipc::Response, String> {
     ensure_main_shell_caller(&webview)?;
     let engine = state.engine.clone();
     run_blocking(move || {
         engine
             .complete_oauth_callback(&callback_url)
             .map_err(|e| e.to_string())?;
-        Ok(engine.status_snapshot())
+        status_response(&engine)
     })
     .await
 }
@@ -407,7 +429,7 @@ pub async fn gamewars_browser_login(
     webview: Webview,
     state: State<'_, DesktopAppState>,
     client_id: Option<String>,
-) -> Result<EngineStatusSnapshot, String> {
+) -> Result<tauri::ipc::Response, String> {
     ensure_main_shell_caller(&webview)?;
     let engine = state.engine.clone();
     run_blocking(move || {
@@ -418,7 +440,7 @@ pub async fn gamewars_browser_login(
                 std::time::Duration::from_secs(180),
             )
             .map_err(|e| e.to_string())?;
-        Ok(engine.status_snapshot())
+        status_response(&engine)
     })
     .await
 }

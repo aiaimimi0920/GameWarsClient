@@ -92,8 +92,8 @@
       })),
     };
 
-    // 非阻塞后台恢复上次存档（不阻塞首帧交互）
-    if (launch.initialSave == null) {
+    // 仅已确认的云端空档免回读；原生本地未命中或旧宿主仍需后台恢复。
+    if (launch.initialSave == null && launch.initialSaveSlot !== "progress") {
       window.GameWarsSDK.load("progress")
         .then((ack) => {
           if (ack?.data && typeof ack.data.score === "number" && state.score === 0) {

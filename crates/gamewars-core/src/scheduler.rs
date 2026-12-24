@@ -164,6 +164,39 @@ impl ZeroStutterScheduler {
     pub fn pending_background_count(&self) -> usize {
         self.p1_queue.len() + self.p2_queue.len()
     }
+
+    pub(crate) fn has_pending_card_jobs(&self) -> bool {
+        !self.p1_queue.is_empty()
+    }
+
+    pub(crate) fn pending_background_jobs(&self) -> impl Iterator<Item = &IoJob> {
+        self.p1_queue.iter().chain(&self.p2_queue)
+    }
+
+    // 仅重排 P1，不改变去重键和名额。被推迟的任务保留给下一批，下载失败时仍能重试。
+    pub(crate) fn defer_busy_prewarm(
+        &mut self,
+        limit: usize,
+        mut busy: impl FnMut(&IoJob) -> bool,
+    ) -> usize {
+        let mut ready = 0;
+        let mut unchecked = self.p1_queue.len();
+        while ready < limit && unchecked > 0 {
+            unchecked -= 1;
+            if busy(&self.p1_queue[ready]) {
+                let job = self.p1_queue.remove(ready).expect("checked P1 index");
+                self.p1_queue.push_back(job);
+            } else {
+                ready += 1;
+            }
+        }
+        // 没有推迟的 P1 时，保留原有 P2 调度行为。
+        if ready == self.p1_queue.len() {
+            limit
+        } else {
+            ready
+        }
+    }
 }
 
 /// 唤醒等待 P0 前台 VFS 并发名额的线程；与 `ZeroStutterScheduler` 成对使用。

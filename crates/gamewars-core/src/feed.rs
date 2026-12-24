@@ -2,95 +2,10 @@
 
 use crate::manifest::Orientation;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ClipKindTag {
-    Overview,
-    ClimaxSlice,
-}
-
-/// 五端统一扁平 DTO（PC `ui/app.js`、Swift `GameWarsFeedClip`、Android `GameWarsAndroidViewModel` 零歧义直解）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FeedClipCard {
-    pub title: String,
-    pub clip_path: String,
-    pub clip_url: String,
-    pub duration_ms: u32,
-    pub kind: ClipKindTag,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slice_id: Option<String>,
-    #[serde(default)]
-    pub loadout_tags: Vec<String>,
-    #[serde(default)]
-    pub preload_files: Vec<String>,
-    #[serde(default)]
-    pub preload_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preset_path: Option<String>,
-}
-
-impl FeedClipCard {
-    pub fn overview(title: String, clip_path: String, clip_url: String, duration_ms: u32) -> Self {
-        Self {
-            title,
-            clip_path,
-            clip_url,
-            duration_ms,
-            kind: ClipKindTag::Overview,
-            slice_id: None,
-            loadout_tags: Vec::new(),
-            preload_files: Vec::new(),
-            preload_bytes: 0,
-            preset_path: None,
-        }
-    }
-
-    pub fn climax_slice(
-        title: String,
-        clip_path: String,
-        clip_url: String,
-        duration_ms: u32,
-        slice_id: String,
-        loadout_tags: Vec<String>,
-        preload_files: Vec<String>,
-        preload_bytes: u64,
-        preset_path: String,
-    ) -> Self {
-        Self {
-            title,
-            clip_path,
-            clip_url,
-            duration_ms,
-            kind: ClipKindTag::ClimaxSlice,
-            slice_id: Some(slice_id),
-            loadout_tags,
-            preload_files,
-            preload_bytes,
-            preset_path: Some(preset_path),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FeedGameItem {
-    pub publication_id: String,
-    pub game_id: String,
-    pub version_id: String,
-    pub slug: String,
-    pub label: String,
-    pub title: String,
-    pub summary: String,
-    pub orientation: Orientation,
-    pub controls: Vec<String>,
-    pub entry_path: String,
-    pub total_bytes: u64,
-    pub boot_files: Vec<String>,
-    pub clips: Vec<FeedClipCard>,
-    pub default_climax_slice_id: String,
-}
+mod card;
+pub use card::{ClipKindTag, FeedClipCard, FeedGameItem};
 
 /// 当前可选目录的轻量摘要。客户端不得用磁盘上的历史样例猜测索引。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,9 +98,19 @@ pub struct FeedSnapshot {
     pub active_ticket: Option<PlayLaunchTicket>,
 }
 
+// 同一份只读条目和编码一起失效；编码仅在原生 JSON 桥首次请求时于控制锁外生成。
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub(crate) struct IpcCatalog {
+    pub entries: Arc<[FeedCatalogEntry]>,
+    #[serde(skip)]
+    pub json: OnceLock<serde_json::Result<String>>,
+}
+
 #[derive(Debug)]
 pub struct SwipeFeedMachine {
     items: Vec<FeedGameItem>,
+    catalog: OnceLock<Arc<IpcCatalog>>,
     game_index: usize,
     clip_index: usize,
     stage: StageState,
@@ -198,6 +123,7 @@ impl SwipeFeedMachine {
         let first_clip = items.first().map(Self::preferred_climax_index).unwrap_or(0);
         Self {
             items,
+            catalog: OnceLock::new(),
             game_index: 0,
             clip_index: first_clip,
             stage: StageState::FeedClip,
@@ -207,6 +133,7 @@ impl SwipeFeedMachine {
     }
 
     pub fn replace_items(&mut self, items: Vec<FeedGameItem>) {
+        self.catalog.take();
         self.items = items;
         self.game_index = 0;
         self.clip_index = self
@@ -219,6 +146,7 @@ impl SwipeFeedMachine {
     }
 
     pub fn upsert_item(&mut self, item: FeedGameItem) {
+        self.catalog.take();
         if let Some(pos) = self
             .items
             .iter()
@@ -244,6 +172,7 @@ impl SwipeFeedMachine {
             return (false, false);
         };
         let was_current = pos == self.game_index;
+        self.catalog.take();
         self.items.remove(pos);
         if self.items.is_empty() {
             self.game_index = 0;
@@ -282,6 +211,23 @@ impl SwipeFeedMachine {
         &self.items
     }
 
+    pub(crate) fn catalog_entries(&self) -> impl Iterator<Item = FeedCatalogEntry> + '_ {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| FeedCatalogEntry::new(index, item))
+    }
+
+    // 目录只取决于 items 的顺序与内容。旧快照在锁外序列化时仍持有自己的不可变版本。
+    pub(crate) fn shared_catalog(&self) -> &Arc<IpcCatalog> {
+        self.catalog.get_or_init(|| {
+            Arc::new(IpcCatalog {
+                entries: self.catalog_entries().collect(),
+                json: OnceLock::new(),
+            })
+        })
+    }
+
     pub fn has_publication(&self, publication_id: &str) -> bool {
         self.items
             .iter()
@@ -294,6 +240,22 @@ impl SwipeFeedMachine {
 
     pub fn current_clip(&self) -> Option<&FeedClipCard> {
         self.current_game()?.clips.get(self.clip_index)
+    }
+
+    pub(crate) fn clip_index(&self) -> usize {
+        self.clip_index
+    }
+
+    /// 概览上的秒玩和预热必须选中同一张爽点卡，不能假定首个切片就是默认项。
+    pub(crate) fn launch_slice(&self) -> Option<&FeedClipCard> {
+        let game = self.current_game()?;
+        self.current_clip()
+            .filter(|clip| clip.kind == ClipKindTag::ClimaxSlice)
+            .or_else(|| {
+                game.clips
+                    .get(Self::preferred_climax_index(game))
+                    .filter(|clip| clip.kind == ClipKindTag::ClimaxSlice)
+            })
     }
 
     pub fn stage(&self) -> &StageState {
@@ -413,6 +375,24 @@ impl SwipeFeedMachine {
         auth_generation: u64,
         save_namespace: String,
     ) -> Option<PlayLaunchTicket> {
+        self.start_play(
+            full_campaign,
+            session_nonce,
+            boot_token,
+            auth_generation,
+            save_namespace,
+        )
+        .cloned()
+    }
+
+    pub(crate) fn start_play(
+        &mut self,
+        full_campaign: bool,
+        session_nonce: &str,
+        boot_token: String,
+        auth_generation: u64,
+        save_namespace: String,
+    ) -> Option<&PlayLaunchTicket> {
         let game = self.items.get(self.game_index)?;
         self.play_generation += 1;
         let gen = self.play_generation;
@@ -443,24 +423,10 @@ impl SwipeFeedMachine {
                 first_frame_ready: false,
                 capsule_expanded: false,
             };
-            self.active_ticket = Some(ticket.clone());
-            return Some(ticket);
+            return Some(self.active_ticket.insert(ticket));
         }
 
-        let current = game.clips.get(self.clip_index);
-        let target_slice_card = current
-            .filter(|c| c.kind == ClipKindTag::ClimaxSlice)
-            .or_else(|| {
-                game.clips.iter().find(|c| {
-                    c.kind == ClipKindTag::ClimaxSlice
-                        && c.slice_id.as_deref() == Some(game.default_climax_slice_id.as_str())
-                })
-            })
-            .or_else(|| {
-                game.clips
-                    .iter()
-                    .find(|c| c.kind == ClipKindTag::ClimaxSlice)
-            });
+        let target_slice_card = self.launch_slice();
 
         let slice_id = target_slice_card
             .and_then(|c| c.slice_id.clone())
@@ -503,8 +469,7 @@ impl SwipeFeedMachine {
             first_frame_ready: false,
             capsule_expanded: false,
         };
-        self.active_ticket = Some(ticket.clone());
-        Some(ticket)
+        Some(self.active_ticket.insert(ticket))
     }
 
     pub fn mark_game_ready(&mut self, expected_session_id: Option<&str>) -> bool {

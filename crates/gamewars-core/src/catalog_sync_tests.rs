@@ -49,11 +49,23 @@ impl CatalogServer {
                 } else {
                     match mode {
                         0 | 6 => (200, json!({"items": [], "nextAfter": null}).to_string()),
-                        1 | 4 => {
+                        1 | 4 | 7 | 8 => {
                             let id = if mode == 4 {
                                 "local-forged"
                             } else {
                                 "pub-catalog"
+                            };
+                            let files = match mode {
+                                7 => json!([
+                                    {"path":"z.bin", "sha256":"bad", "size":1},
+                                    {"path":"z.bin", "sha256":format!(" {} ", "A".repeat(64)), "size":2},
+                                    {"path":"../escape", "sha256":"a".repeat(64), "size":1},
+                                    {"path":"large", "sha256":"b".repeat(64), "size":33554433},
+                                    {"path":"a.bin", "sha256":"c".repeat(64), "size":3},
+                                    {"path":"z.bin", "sha256":"d".repeat(64), "size":4}
+                                ]),
+                                8 => json!([{"path":"a.bin", "sha256":"f".repeat(64), "size":5}]),
+                                _ => json!([]),
                             };
                             (200, json!({
                                 "items": [{
@@ -62,7 +74,7 @@ impl CatalogServer {
                                     "label": "test", "title": "目录夹具", "summary": "",
                                     "orientation": "portrait", "controls": ["touch"],
                                     "entryPath": "index.html", "totalBytes": 1,
-                                    "bootFiles": [], "overviewClip": null, "files": [],
+                                    "bootFiles": [], "overviewClip": null, "files": files,
                                     "defaultSliceId": "test", "climaxSlices": [{
                                         "id": "test", "title": "测试", "loadoutTags": [],
                                         "clipPath": "clip.mp4", "clipUrl": "", "durationMs": 12000,
@@ -96,6 +108,49 @@ impl CatalogServer {
 
     fn set_mode(&self, mode: u8) {
         self.mode.store(mode, Ordering::Release);
+    }
+}
+
+#[test]
+fn feed_manifest_validation_matches_public_api_and_replaces_old_paths() {
+    let server = CatalogServer::new();
+    server.set_mode(7);
+    let client = crate::cloud::GameWarsCloudClient::try_new(&server.origin).unwrap();
+    let page = client.fetch_feed(None).unwrap();
+    let files = &page.authorized_files["pub-catalog"];
+    assert_eq!(files.len(), 2);
+    assert_eq!(files["z.bin"], ("a".repeat(64), 2));
+    assert_eq!(files["a.bin"], ("c".repeat(64), 3));
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine =
+        GameWarsEngine::new(dir.path(), 64 << 20, "pc", Some(server.origin.clone())).unwrap();
+    for mode in [7, 1, 8, 0] {
+        server.set_mode(mode);
+        engine.sync_remote_feed(None).unwrap();
+        let ctrl = engine.control.lock();
+        if mode == 0 {
+            assert!(!ctrl.manifests.contains_key("pub-catalog"));
+            continue;
+        }
+        let manifest = &ctrl.manifests["pub-catalog"];
+        assert!(manifest.trusted_manifest);
+        assert!(manifest.get("../escape").is_none());
+        assert!(manifest.get("large").is_none());
+        if mode == 8 {
+            assert!(manifest.get("z.bin").is_none());
+            assert_eq!(
+                manifest.get("a.bin"),
+                Some(&(Arc::from("f".repeat(64)), Some(5)))
+            );
+        } else {
+            for (path, (sha, size)) in files {
+                assert_eq!(
+                    manifest.get(path),
+                    Some(&(Arc::from(sha.as_str()), Some(*size)))
+                );
+            }
+        }
     }
 }
 
@@ -179,6 +234,75 @@ impl Drop for CatalogServer {
 fn import_sample(engine: &GameWarsEngine) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/sky-blade-bastion");
     engine.import_local_sample_dir(&path).unwrap().game_id
+}
+
+#[test]
+fn ipc_catalog_reuses_only_immutable_entries_and_reindexes_on_change() {
+    use std::sync::Arc;
+
+    let data = tempfile::tempdir().unwrap();
+    let engine = GameWarsEngine::new(data.path(), 64 << 20, "android", None).unwrap();
+    let snapshot = || {
+        let ipc = engine.ipc_status_snapshot();
+        let expected = serde_json::to_string(&engine.status_snapshot()).unwrap();
+        assert_eq!(engine.ipc_status_json().unwrap(), expected);
+        assert_eq!(engine.ipc_status_json().unwrap(), expected);
+        assert_eq!(
+            serde_json::to_vec(&ipc).unwrap(),
+            serde_json::to_vec(&engine.status_snapshot()).unwrap()
+        );
+        ipc
+    };
+    assert!(snapshot().catalog.is_empty());
+    import_sample(&engine);
+    let local = snapshot();
+    let mut item = local.feed.current_game.unwrap();
+    let mut other = item.clone();
+    other.publication_id = "pub-other".into();
+    other.summary = "引号\"、换行\n、\0、反斜线\\、🎮、\"catalog\":null}".into();
+    item.title = "旧标题".into();
+    engine.load_feed_items(vec![item, other]);
+    let first = snapshot();
+    let cached = engine.control.lock().feed.shared_catalog().clone();
+    assert!(cached.json.get().unwrap().is_ok());
+    engine.swipe_game(1);
+    engine.enter_play(false);
+    let playing = snapshot();
+    assert!(Arc::ptr_eq(&first.catalog, &playing.catalog));
+    assert_eq!(playing.feed.game_index, 1);
+    assert!(playing.feed.active_ticket.is_some());
+    engine
+        .set_bearer_token("other-account".into(), false)
+        .unwrap();
+    let switched = snapshot();
+    assert!(Arc::ptr_eq(
+        &cached,
+        engine.control.lock().feed.shared_catalog()
+    ));
+    assert!(Arc::ptr_eq(&first.catalog, &switched.catalog));
+    assert_ne!(switched.auth_generation, playing.auth_generation);
+    assert_ne!(switched.save_namespace, playing.save_namespace);
+    assert!(switched.feed.active_ticket.is_none());
+
+    import_sample(&engine);
+    let replaced = snapshot();
+    assert!(!Arc::ptr_eq(
+        &cached,
+        engine.control.lock().feed.shared_catalog()
+    ));
+    assert!(!Arc::ptr_eq(&first.catalog, &replaced.catalog));
+    assert_eq!(first.catalog[0].title, "旧标题");
+    assert_eq!(replaced.catalog[0].title, local.catalog[0].title);
+    engine.evict_unlisted_publication(&replaced.catalog[0].publication_id);
+    let evicted = snapshot();
+    assert_eq!(evicted.catalog.len(), 1);
+    assert_eq!(evicted.catalog[0].publication_id, "pub-other");
+    assert_eq!(evicted.catalog[0].game_index, 0);
+    assert_eq!(replaced.catalog[1].game_index, 1);
+    engine
+        .set_api_origin("http://127.0.0.1:40001".into())
+        .unwrap();
+    assert!(snapshot().catalog.is_empty());
 }
 
 #[test]

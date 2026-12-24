@@ -294,6 +294,7 @@
       presetPath: typeof raw?.presetPath === "string" ? raw.presetPath : "",
       preset: raw?.preset && typeof raw.preset === "object" ? raw.preset : null,
       initialSave: raw?.initialSave ?? null,
+      initialSaveSlot: raw?.initialSaveSlot === "progress" ? "progress" : null,
     };
   }
 

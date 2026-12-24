@@ -8,6 +8,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 use tempfile::tempdir;
 
+mod cancellation;
+
 fn register(engine: &GameWarsEngine, path: &str, body: &[u8]) -> String {
     let sha = hex::encode(Sha256::digest(body));
     engine
@@ -15,12 +17,8 @@ fn register(engine: &GameWarsEngine, path: &str, body: &[u8]) -> String {
         .lock()
         .manifests
         .entry("pub-test".into())
-        .or_insert_with(|| RegisteredGameFiles {
-            trusted_manifest: true,
-            ..Default::default()
-        })
-        .files
-        .insert(path.into(), (sha.clone(), Some(body.len() as u64)));
+        .or_insert_with(|| RegisteredGameFiles::trusted([]))
+        .record_verified(path, &sha, body.len() as u64);
     sha
 }
 
@@ -32,6 +30,75 @@ fn enqueue(engine: &GameWarsEngine, path: &str) {
         key: format!("pub-test:{path}"),
         bytes: 0,
     }));
+}
+
+#[test]
+fn launch_queue_prioritizes_entry_and_actual_preset_even_from_overview() {
+    let dir = tempdir().unwrap();
+    let engine = GameWarsEngine::new(dir.path(), 32 * 1024 * 1024, "test", None).unwrap();
+    let sample =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/sky-blade-bastion");
+    let mut game = engine.import_local_sample_dir(&sample).unwrap();
+    game.default_climax_slice_id = game.clips[2].slice_id.clone().unwrap();
+    game.boot_files.reverse();
+    for index in [0, 1, 2] {
+        engine.load_feed_items(vec![game.clone()]);
+        engine.select_clip(index);
+        let mut paths = Vec::new();
+        {
+            let mut scheduler = engine.scheduler.lock();
+            while let Some(job) = scheduler.poll_next() {
+                paths.push(job.key.split_once(':').unwrap().1.to_owned());
+                scheduler.complete(job.priority);
+            }
+        }
+        let ticket = engine.enter_play(false).active_ticket.unwrap();
+        assert_eq!(&paths[..2], &[ticket.entry_path, ticket.preset_path]);
+        let target = &game.clips[if index == 0 { 2 } else { index }];
+        assert!(game
+            .boot_files
+            .iter()
+            .chain(&target.preload_files)
+            .all(|p| paths.contains(p)));
+        assert_eq!(paths.len(), 6, "入口与预设不得重复排队");
+        engine.exit_play_to_feed();
+    }
+}
+
+#[test]
+fn parallel_warmup_never_consumes_the_next_cards_queue() {
+    let dir = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let engine = GameWarsEngine::new(
+        dir.path(),
+        1024 * 1024,
+        "test",
+        Some(format!("http://{address}")),
+    )
+    .unwrap();
+    let body = b"first asset".to_vec();
+    register(&engine, "first.bin", &body);
+    register(&engine, "new.bin", b"second asset");
+    enqueue(&engine, "first.bin");
+    let (started_tx, started_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || serve_first(listener, started_tx, resume_rx, body));
+    let background = engine.clone();
+    let worker = std::thread::spawn(move || background.prewarm_parallel(32, 4));
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    engine.scheduler.lock().bump_background_generation();
+    enqueue(&engine, "new.bin");
+    resume_tx.send(()).unwrap();
+    let warmed = worker.join().unwrap();
+    let mut stop = std::net::TcpStream::connect(address).unwrap();
+    stop.write_all(b"GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let paths = server.join().unwrap();
+    assert_eq!(warmed, 1);
+    assert_eq!(paths.len(), 1, "旧批次不应跨代抢跑: {paths:?}");
+    assert_eq!(engine.pending_prewarm_count(), 1);
+    assert_eq!(engine.scheduler.lock().inflight_counts(), (0, 0));
 }
 
 #[test]
@@ -280,13 +347,17 @@ fn feed_sync_conditional_etag_304_skips_reparse_and_preserves_feed_generation() 
         saw_inm
     });
 
+    let before_sync = engine.delivery_epoch.load(Ordering::Acquire);
     let snap1 = engine.sync_remote_feed(None).unwrap();
+    let after_sync = engine.delivery_epoch.load(Ordering::Acquire);
+    assert_ne!(before_sync, after_sync);
     assert_eq!(snap1.total_games, 1);
     let gen_after_first = engine.control.lock().feed_generation;
 
     let snap2 = engine.sync_remote_feed(None).unwrap();
     assert_eq!(snap2.total_games, 1);
     assert_eq!(engine.control.lock().feed_generation, gen_after_first);
+    assert_eq!(engine.delivery_epoch.load(Ordering::Acquire), after_sync);
     assert!(
         server.join().unwrap(),
         "第二次刷新必须携带 If-None-Match 协商头"

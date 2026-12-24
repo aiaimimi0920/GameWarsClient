@@ -184,23 +184,19 @@ pub extern "system" fn Java_com_yamiyu_gamewars_core_GameWarsCoreJni_nativeVfsRe
         {
             return 400;
         }
-        let end = start + i64::from(length) - 1;
-        let range = format!("bytes={start}-{end}");
-        let res = match engine.vfs_resolve(&id, &path, Some(&range)) {
-            Ok(res) => res,
-            Err(error) => return map_error(error).status.into(),
-        };
-        if res.status != 206
-            || res.etag != tag
-            || res.total_size != total as u64
-            || res.body.len() != length as usize
-            || res.content_range.as_deref() != Some(&format!("bytes {start}-{end}/{total}"))
-        {
-            return 412;
-        }
-        match env.set_byte_array_region(&destination, 0, signed(&res.body)) {
-            Ok(()) => 206,
-            Err(_) => 502,
+        let start = start as u64;
+        match engine.with_vfs_window(
+            &id,
+            &path,
+            &tag,
+            total as u64,
+            start..start + length as u64,
+            |bytes| env.set_byte_array_region(&destination, 0, signed(bytes)),
+        ) {
+            Ok(Some(Ok(()))) => 206,
+            Ok(Some(Err(_))) => 502,
+            Ok(None) => 412,
+            Err(error) => map_error(error).status.into(),
         }
     })
 }

@@ -1,15 +1,17 @@
 //! `GameWarsEngine` 控制面：状态机协调、单局启动票据签发、OAuth2 单次事务核验与本地样本导入。
+mod catalog;
 mod prewarm;
+mod status;
 
 use crate::auth::{
     csprng_hex_nonce, verify_oauth_callback_url, AuthSession, PendingOAuthTransaction,
     PkceChallenge, DEFAULT_GAMEWARS_ORIGIN, DEFAULT_NACCOUNT_ISSUER, DEFAULT_NATIVE_CLIENT_ID,
 };
 use crate::auth_loopback::{open_system_browser, LoopbackOAuthListener};
-use crate::cloud::{CloudError, FeedFetchOutcome, GameWarsCloudClient};
+use crate::cloud::{CloudError, GameWarsCloudClient};
 pub use crate::engine_io::{parse_single_http_range, VfsResponse};
-use crate::feed::{FeedCatalogEntry, FeedClipCard, FeedGameItem, FeedSnapshot, SwipeFeedMachine};
-use crate::manifest::{is_valid_object_id, pack_game_directory};
+use crate::feed::{FeedCatalogEntry, FeedGameItem, FeedSnapshot, SwipeFeedMachine};
+use crate::manifest::is_valid_object_id;
 use crate::saves::{derive_save_namespace, AccountSaveStore};
 use crate::scheduler::{SchedulerNotifier, ZeroStutterScheduler};
 use crate::storage::{CacheStats, DiskStorageManager, StorageError};
@@ -24,7 +26,7 @@ use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EngineStatusSnapshot {
+pub struct EngineStatusSnapshot<Catalog = Vec<FeedCatalogEntry>> {
     pub api_origin: String,
     pub platform: String,
     pub authenticated_principal: Option<String>,
@@ -33,8 +35,10 @@ pub struct EngineStatusSnapshot {
     pub play_mode_io_locked: bool,
     pub cache: CacheStats,
     pub feed: FeedSnapshot,
-    pub catalog: Vec<FeedCatalogEntry>,
+    pub catalog: Catalog,
 }
+
+pub type IpcStatusSnapshot = EngineStatusSnapshot<Arc<[FeedCatalogEntry]>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicationAccess {
@@ -65,11 +69,7 @@ pub enum EngineError {
     InvalidInput(String),
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct RegisteredGameFiles {
-    pub(crate) files: BTreeMap<String, (String, Option<u64>)>,
-    pub(crate) trusted_manifest: bool,
-}
+pub(crate) use catalog::RegisteredGameFiles;
 
 pub(crate) struct ControlState {
     pub(crate) api_client: GameWarsCloudClient,
@@ -94,7 +94,7 @@ pub struct GameWarsEngine {
     pub(crate) scheduler: Arc<Mutex<ZeroStutterScheduler>>,
     pub(crate) scheduler_notifier: Arc<SchedulerNotifier>,
     pub(crate) control: Arc<Mutex<ControlState>>,
-    pub(crate) inflight_fetches: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>,
+    pub(crate) inflight_fetches: Arc<Mutex<BTreeMap<String, Arc<crate::engine_io::AssetFlight>>>>,
     pub(crate) play_io_circuit_breaker: Arc<AtomicBool>,
     // 在控制锁内、变更可交付性之前递增；读者仅在发生竞争时才回锁判别具体原因。
     pub(crate) delivery_epoch: Arc<AtomicU64>,
@@ -172,16 +172,22 @@ impl GameWarsEngine {
         (ns, sess, ctrl.api_client.clone())
     }
 
+    fn advance_feed_locked(&self, ctrl: &mut ControlState) {
+        // 与 VFS 的无锁交付检查同步。先失效，再经调度锁切代，避免 P0 检查与入睡之间丢失唤醒。
+        self.delivery_epoch.fetch_add(1, Ordering::Release);
+        ctrl.feed_generation += 1;
+        self.unwind_active_play_locked(ctrl);
+        self.scheduler_notifier.notify_all_p0();
+    }
+
     pub fn set_api_origin(&self, origin: String) -> Result<(), EngineError> {
         let next_client = GameWarsCloudClient::try_new(&origin)?;
         let mut ctrl = self.control.lock();
         if ctrl.api_client.origin() != next_client.origin() {
-            self.delivery_epoch.fetch_add(1, Ordering::Release);
-            self.scheduler_notifier.notify_all_p0();
+            self.advance_feed_locked(&mut ctrl);
             ctrl.api_client = next_client;
             ctrl.auth_generation += 1;
             ctrl.next_oauth_attempt += 1;
-            ctrl.feed_generation += 1;
             ctrl.session = None;
             ctrl.pending_oauth = None;
             ctrl.manifests.clear();
@@ -189,7 +195,6 @@ impl GameWarsEngine {
             ctrl.revoked_publications.clear();
             ctrl.last_feed_etag = None;
             ctrl.feed.replace_items(Vec::new());
-            self.unwind_active_play_locked(&mut ctrl);
         }
         Ok(())
     }
@@ -331,167 +336,6 @@ impl GameWarsEngine {
         Ok(Some(principal))
     }
 
-    pub fn import_local_sample_dir(&self, source_dir: &Path) -> Result<FeedGameItem, EngineError> {
-        let (bundle, blob_paths) = pack_game_directory(source_dir, None)
-            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-        let pub_id = format!("local-{}", bundle.manifest.slug);
-        let game_id = format!("game-{}", bundle.manifest.slug);
-        let ver_id = format!("ver-{}-1", bundle.manifest.slug);
-
-        self.storage.put_blobs_from_paths_batch(&blob_paths)?;
-
-        let mut file_map = BTreeMap::new();
-        for f in &bundle.files {
-            file_map.insert(f.path.clone(), (f.sha256.clone(), Some(f.size)));
-        }
-
-        let mut clips = Vec::new();
-        if let Some(oc) = &bundle.manifest.overview_clip {
-            clips.push(FeedClipCard::overview(
-                oc.title.clone(),
-                oc.clip_path.clone(),
-                format!("gamewars-game://localhost/{pub_id}/{}", oc.clip_path),
-                oc.duration_ms,
-            ));
-        }
-        for (idx, s) in bundle.manifest.climax_slices.iter().enumerate() {
-            let preload_bytes = bundle
-                .slice_summaries
-                .get(idx)
-                .map(|ss| ss.preload_bytes)
-                .unwrap_or(0);
-            clips.push(FeedClipCard::climax_slice(
-                s.title.clone(),
-                s.clip_path.clone(),
-                format!("gamewars-game://localhost/{pub_id}/{}", s.clip_path),
-                s.duration_ms,
-                s.id.clone(),
-                s.loadout_tags.clone(),
-                s.preload_files.clone(),
-                preload_bytes,
-                s.preset_path.clone(),
-            ));
-        }
-
-        let default_slice = bundle.manifest.climax_slices[0].id.clone();
-        let item = FeedGameItem {
-            publication_id: pub_id.clone(),
-            game_id,
-            version_id: ver_id,
-            slug: bundle.manifest.slug,
-            label: "v1.0.0".to_string(),
-            title: bundle.manifest.title,
-            summary: bundle.manifest.summary,
-            orientation: bundle.manifest.orientation,
-            controls: bundle.manifest.controls,
-            entry_path: bundle.manifest.entry,
-            total_bytes: bundle.total_bytes,
-            boot_files: bundle.manifest.boot_files,
-            clips,
-            default_climax_slice_id: default_slice,
-        };
-
-        let mut ctrl = self.control.lock();
-        ctrl.revoked_publications.remove(&pub_id);
-        ctrl.local_publications.insert(pub_id.clone());
-        ctrl.manifests.insert(
-            pub_id,
-            RegisteredGameFiles {
-                files: file_map,
-                trusted_manifest: true,
-            },
-        );
-        ctrl.feed.upsert_item(item.clone());
-        Ok(item)
-    }
-
-    pub fn sync_remote_feed(&self, orientation: Option<&str>) -> Result<FeedSnapshot, EngineError> {
-        let orient_key = orientation.unwrap_or("").trim().to_string();
-        let (client, expected_origin, expected_feed_gen, expected_play_gen, cached_etag) = {
-            let ctrl = self.control.lock();
-            if ctrl.feed.is_playing() {
-                return Err(EngineError::SessionRevoked("FEED_SYNC_SUPERSEDED".into()));
-            }
-            let etag = ctrl
-                .last_feed_etag
-                .as_ref()
-                .filter(|(k, _)| k == &orient_key)
-                .map(|(_, tag)| tag.clone());
-            (
-                ctrl.api_client.clone(),
-                ctrl.api_client.origin().to_string(),
-                ctrl.feed_generation,
-                ctrl.feed.play_generation(),
-                etag,
-            )
-        };
-        let outcome = client.fetch_feed_conditional(orientation, cached_etag.as_deref())?;
-        let mut ctrl = self.control.lock();
-        if ctrl.api_client.origin() != expected_origin
-            || ctrl.feed_generation != expected_feed_gen
-            || ctrl.feed.play_generation() != expected_play_gen
-        {
-            return Err(EngineError::SessionRevoked("FEED_SYNC_SUPERSEDED".into()));
-        }
-        let (fetched, next_etag) = match outcome {
-            FeedFetchOutcome::NotModified => {
-                return Ok(ctrl.feed.snapshot());
-            }
-            FeedFetchOutcome::Modified(bundle, etag) => (bundle, etag),
-        };
-        self.unwind_active_play_locked(&mut ctrl);
-        ctrl.feed_generation += 1;
-        ctrl.last_feed_etag = next_etag.map(|tag| (orient_key, tag));
-        // 远端页不能覆盖显式本地导入；失败不变更目录，空页只移除远端卡。
-        let local_items: Vec<_> = ctrl
-            .feed
-            .items()
-            .iter()
-            .filter(|item| ctrl.local_publications.contains(&item.publication_id))
-            .cloned()
-            .collect();
-        let local_ids = ctrl.local_publications.clone();
-        // 仅解除远端明确重新在架发布的版本撤销记录；单页缺席不是全局下架。
-        let active_remote_ids: BTreeSet<String> = fetched
-            .items
-            .iter()
-            .map(|i| i.publication_id.clone())
-            .collect();
-        for pub_id in &active_remote_ids {
-            ctrl.revoked_publications.remove(pub_id);
-        }
-        ctrl.manifests
-            .retain(|k, _| local_ids.contains(k) || active_remote_ids.contains(k));
-        for (pub_id, auth_map) in fetched.authorized_files {
-            let files = auth_map
-                .into_iter()
-                .map(|(p, (sha, sz))| (p, (sha, Some(sz))))
-                .collect();
-            ctrl.manifests.insert(
-                pub_id,
-                RegisteredGameFiles {
-                    files,
-                    trusted_manifest: true,
-                },
-            );
-        }
-        let mut items = fetched.items;
-        items.extend(local_items);
-        ctrl.feed.replace_items(items);
-        self.enqueue_current_card_prewarm_locked(&mut ctrl);
-        Ok(ctrl.feed.snapshot())
-    }
-
-    pub fn load_feed_items(&self, items: Vec<FeedGameItem>) -> FeedSnapshot {
-        let mut ctrl = self.control.lock();
-        self.unwind_active_play_locked(&mut ctrl);
-        ctrl.feed_generation += 1;
-        ctrl.last_feed_etag = None;
-        ctrl.feed.replace_items(items);
-        self.enqueue_current_card_prewarm_locked(&mut ctrl);
-        ctrl.feed.snapshot()
-    }
-
     fn resume_card_io(&self, ctrl: &mut ControlState) {
         self.unlock_feed_io();
         self.enqueue_current_card_prewarm_locked(ctrl);
@@ -499,10 +343,21 @@ impl GameWarsEngine {
 
     pub fn jump_to_publication(&self, publication_id: &str) -> bool {
         let mut ctrl = self.control.lock();
-        if !is_valid_object_id(publication_id)
-            || ctrl.revoked_publications.contains(publication_id)
-            || !ctrl.feed.select_publication(publication_id)
+        if !is_valid_object_id(publication_id) || ctrl.revoked_publications.contains(publication_id)
         {
+            return false;
+        }
+        // 同卡复选不能让有限预热预算反复花在入口上；队列耗尽后仍允许补缺或重试。
+        if !ctrl.feed.is_playing()
+            && ctrl
+                .feed
+                .current_game()
+                .is_some_and(|item| item.publication_id == publication_id)
+            && self.scheduler.lock().has_pending_card_jobs()
+        {
+            return true;
+        }
+        if !ctrl.feed.select_publication(publication_id) {
             return false;
         }
         self.resume_card_io(&mut ctrl);
@@ -528,36 +383,42 @@ impl GameWarsEngine {
 
     pub fn select_clip(&self, index: usize) -> FeedSnapshot {
         let mut ctrl = self.control.lock();
-        if ctrl.feed.select_clip_index(index) {
+        let changed = ctrl.feed.clip_index() != index;
+        if ctrl.feed.select_clip_index(index)
+            && (changed || !self.scheduler.lock().has_pending_card_jobs())
+        {
             self.enqueue_current_card_prewarm_locked(&mut ctrl);
         }
         ctrl.feed.snapshot()
     }
 
     pub fn enter_play(&self, full_campaign: bool) -> FeedSnapshot {
+        self.begin_play(full_campaign).feed.snapshot()
+    }
+
+    fn begin_play(&self, full_campaign: bool) -> parking_lot::MutexGuard<'_, ControlState> {
         let (Ok(nonce), Ok(boot_token)) = (csprng_hex_nonce(8), csprng_hex_nonce(16)) else {
-            return self.control.lock().feed.snapshot();
+            return self.control.lock();
         };
         let mut ctrl = self.control.lock();
         let auth_gen = ctrl.auth_generation;
-        let origin = ctrl.api_client.origin().to_string();
         let principal = ctrl.session.as_ref().map(|s| s.principal.as_str());
-        let save_ns = derive_save_namespace(&origin, principal);
-        if let Some(ticket) =
-            ctrl.feed
-                .enter_play(full_campaign, &nonce, boot_token, auth_gen, save_ns)
+        let save_ns = derive_save_namespace(ctrl.api_client.origin(), principal);
+        if let Some(publication_id) = ctrl
+            .feed
+            .start_play(full_campaign, &nonce, boot_token, auth_gen, save_ns)
+            .map(|ticket| ticket.publication_id.clone())
         {
             self.play_io_circuit_breaker.store(true, Ordering::Release);
             self.scheduler.lock().enter_play_mode();
-            let hashes: Vec<String> = ctrl
+            let hashes = ctrl
                 .manifests
-                .get(&ticket.publication_id)
-                .map(|reg| reg.files.values().map(|(sha, _)| sha.clone()).collect())
+                .get(&publication_id)
+                .map(RegisteredGameFiles::play_pins)
                 .unwrap_or_default();
-            self.storage
-                .set_active_play_pins(ticket.publication_id, hashes);
+            self.storage.activate_play_pins(publication_id, hashes);
         }
-        ctrl.feed.snapshot()
+        ctrl
     }
 
     pub fn mark_game_ready(&self) -> FeedSnapshot {
@@ -571,11 +432,18 @@ impl GameWarsEngine {
     }
 
     pub fn exit_play_session(&self, expected_session_id: Option<&str>) -> FeedSnapshot {
+        self.finish_play(expected_session_id).feed.snapshot()
+    }
+
+    fn finish_play(
+        &self,
+        expected_session_id: Option<&str>,
+    ) -> parking_lot::MutexGuard<'_, ControlState> {
         let mut ctrl = self.control.lock();
         if ctrl.feed.exit_play_if_session(expected_session_id) {
             self.resume_card_io(&mut ctrl);
         }
-        ctrl.feed.snapshot()
+        ctrl
     }
 
     pub fn exit_play_to_feed(&self) -> FeedSnapshot {
@@ -636,29 +504,5 @@ impl GameWarsEngine {
 
     pub fn is_authorized_publication(&self, publication_id: &str) -> bool {
         self.publication_access(publication_id) == PublicationAccess::Authorized
-    }
-
-    pub fn status_snapshot(&self) -> EngineStatusSnapshot {
-        let ctrl = self.control.lock();
-        let origin = ctrl.api_client.origin().to_string();
-        let principal = ctrl.session.as_ref().map(|s| s.principal.clone());
-        let save_namespace = derive_save_namespace(&origin, principal.as_deref());
-        EngineStatusSnapshot {
-            api_origin: origin,
-            platform: self.platform.clone(),
-            authenticated_principal: principal,
-            auth_generation: ctrl.auth_generation,
-            save_namespace,
-            play_mode_io_locked: self.is_play_io_locked(),
-            cache: self.storage.stats(self.saves.total_save_count()),
-            feed: ctrl.feed.snapshot(),
-            catalog: ctrl
-                .feed
-                .items()
-                .iter()
-                .enumerate()
-                .map(|(index, item)| FeedCatalogEntry::new(index, item))
-                .collect(),
-        }
     }
 }
