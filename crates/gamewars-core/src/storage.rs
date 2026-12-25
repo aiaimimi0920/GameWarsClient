@@ -201,6 +201,20 @@ pub struct DiskStorageManager {
     payload_opens: AtomicU64,
 }
 
+#[test]
+fn blob_path_keeps_native_separators_and_unicode_roots() {
+    let sha = "ab12".repeat(16);
+    let mut path = PathBuf::new();
+    for root in ["", "缓存", "缓存/游戏/", "C:/GameWars/数据", "短", ""] {
+        let root = Path::new(root);
+        path = DiskStorageManager::blob_path_in(root, &sha, path);
+        assert_eq!(
+            path.as_os_str(),
+            root.join("blobs").join("ab").join(&sha).as_os_str()
+        );
+    }
+}
+
 impl DiskStorageManager {
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
@@ -214,12 +228,18 @@ impl DiskStorageManager {
             .join(format!("{prefix}.{pid}.{seq}.tmp"))
     }
 
-    fn blob_path_in(root: &Path, sha256: &str) -> PathBuf {
-        root.join("blobs").join(&sha256[0..2]).join(sha256)
+    fn blob_path_in(root: &Path, sha256: &str, mut path: PathBuf) -> PathBuf {
+        path.clear();
+        path.reserve(root.as_os_str().len() + "/blobs/00/".len() + sha256.len());
+        path.push(root);
+        path.push("blobs");
+        path.push(&sha256[..2]);
+        path.push(sha256);
+        path
     }
 
     pub fn blob_path(&self, sha256: &str) -> PathBuf {
-        Self::blob_path_in(&self.root_dir, sha256)
+        Self::blob_path_in(&self.root_dir, sha256, PathBuf::new())
     }
 
     pub fn set_quota_bytes(&self, next_quota: u64) -> Result<Vec<String>, StorageError> {
@@ -256,9 +276,7 @@ impl DiskStorageManager {
         let Some(size) = expected_size else {
             return false;
         };
-        fs::symlink_metadata(self.blob_path(sha256))
-            .map(|m| m.is_file() && m.len() == size)
-            .unwrap_or(false)
+        self.blob_file_matches(sha256, size)
     }
 
     pub fn blob_size(&self, sha256: &str) -> Option<u64> {

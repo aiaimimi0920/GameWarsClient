@@ -53,8 +53,15 @@ impl<W: Write> RangeTeeWriter<W> {
         options: &RequestOptions<'_>,
         known: Option<&(ReadPlan, u64)>,
     ) -> Self {
-        let window = if options.head || options.prewarm.is_some() {
+        let window = if options.head {
             0..0
+        } else if options.prewarm.is_some() {
+            // 可信小块只保留一份写盘缓冲，校验提交后可直接交给正在等候的前台请求。
+            // 大块或未知长度仍流式写盘，不为可能出现的读者额外分配正文。
+            match known {
+                Some((_, total)) if *total <= DISK_BUFFER_BYTES => 0..*total,
+                _ => 0..0,
+            }
         } else if let Some((plan, total)) = known {
             let requested = match plan.read_range {
                 Some((start, end)) => start..end + 1,
@@ -209,32 +216,54 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_and_partial_keep_streaming_with_bounded_disk_buffer() {
-        for opts in [
-            RequestOptions {
-                prewarm: Some(1),
-                ..Default::default()
-            },
-            RequestOptions {
-                range: Some("bytes=2-4"),
-                ..Default::default()
-            },
-        ] {
-            let plan = (opts.plan(&"a".repeat(64), 6).unwrap(), 6);
+    fn prewarm_uses_one_bounded_buffer_even_without_waiters() {
+        let opts = RequestOptions {
+            prewarm: Some(1),
+            ..Default::default()
+        };
+        for size in [6, DISK_BUFFER_BYTES, DISK_BUFFER_BYTES + 1] {
+            let plan = (opts.plan(&"a".repeat(64), size).unwrap(), size);
             let mut disk = Vec::new();
             let mut writer = RangeTeeWriter::new(&mut disk, &opts, Some(&plan));
-            assert_eq!(writer.inner.capacity(), 6);
-            writer.write_all(b"abc").unwrap();
+            let budget = size.min(DISK_BUFFER_BYTES) as usize;
+            assert_eq!(
+                writer.inner.capacity() + writer.capture.bytes.capacity(),
+                budget
+            );
+            let body = vec![7; size as usize];
+            writer.write_all(&body[..3]).unwrap();
             writer.flush().unwrap();
-            writer.write_all(b"def").unwrap();
+            writer.write_all(&body[3..]).unwrap();
             writer.flush().unwrap();
             let captured = writer.finish();
-            assert_eq!(disk, b"abcdef");
-            if opts.prewarm.is_some() {
-                assert_eq!(captured.bytes.capacity(), 0);
+            assert_eq!(disk, body);
+            if size <= DISK_BUFFER_BYTES {
+                assert_eq!(captured.take_if_complete(None, size).unwrap(), body);
             } else {
-                assert_eq!(captured.take_if_complete(Some((2, 4)), 6).unwrap(), b"cde");
+                assert_eq!(captured.bytes.capacity(), 0);
             }
         }
+        let unknown = RangeTeeWriter::new(Vec::new(), &opts, None);
+        assert_eq!(unknown.capture.bytes.capacity(), 0);
+        assert_eq!(unknown.inner.capacity(), DISK_BUFFER_BYTES as usize);
+    }
+
+    #[test]
+    fn partial_keeps_streaming_with_bounded_disk_buffer() {
+        let opts = RequestOptions {
+            range: Some("bytes=2-4"),
+            ..Default::default()
+        };
+        let plan = (opts.plan(&"a".repeat(64), 6).unwrap(), 6);
+        let mut disk = Vec::new();
+        let mut writer = RangeTeeWriter::new(&mut disk, &opts, Some(&plan));
+        assert_eq!(writer.inner.capacity(), 6);
+        writer.write_all(b"abc").unwrap();
+        writer.flush().unwrap();
+        writer.write_all(b"def").unwrap();
+        writer.flush().unwrap();
+        let captured = writer.finish();
+        assert_eq!(disk, b"abcdef");
+        assert_eq!(captured.take_if_complete(Some((2, 4)), 6).unwrap(), b"cde");
     }
 }

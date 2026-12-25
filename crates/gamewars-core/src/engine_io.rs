@@ -15,6 +15,7 @@ use capture::{CapturedBody, RangeTeeWriter};
 use delivery::Delivery;
 pub(crate) use flight::AssetFlight;
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write;
 use std::sync::atomic::Ordering;
@@ -85,6 +86,11 @@ impl RequestOptions<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RESPONSE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl ReadPlan {
     fn response(
         &self,
@@ -94,6 +100,12 @@ impl ReadPlan {
         cached: bool,
         body: Vec<u8>,
     ) -> VfsResponse {
+        #[cfg(test)]
+        RESPONSE_BUILDS.set(RESPONSE_BUILDS.get() + 1);
+        let mut etag = String::with_capacity(34);
+        etag.push('"');
+        etag.push_str(&sha[..32]);
+        etag.push('"');
         VfsResponse {
             status: if self.not_modified {
                 304
@@ -104,10 +116,13 @@ impl ReadPlan {
             },
             content_type: content_type_for_path(path).to_string(),
             total_size: size,
-            content_range: self
-                .range
-                .map(|(start, end)| format!("bytes {start}-{end}/{size}")),
-            etag: format!("\"{}\"", &sha[..32]),
+            content_range: self.range.map(|(start, end)| {
+                // 1 GiB 内的偏移和总长各至多十位，超出仍由 String 正常增长。
+                let mut header = String::with_capacity(38);
+                write!(header, "bytes {start}-{end}/{size}").unwrap();
+                header
+            }),
+            etag,
             from_disk_cache: cached,
             body,
         }
@@ -211,15 +226,16 @@ impl GameWarsEngine {
         rel_path: &str,
         generation: u64,
     ) -> Result<(), EngineError> {
-        self.vfs_resolve_inner(
-            publication_id,
-            rel_path,
+        let delivery = self.delivery(publication_id, rel_path, false)?;
+        self.resolve_delivery(
+            delivery,
             RequestOptions {
                 prewarm: Some(generation),
                 ..Default::default()
             },
+            // 仍执行文件检查、完整性校验与交付复核，但不构造无人使用的 HTTP 响应头。
+            |_, _, _, _, _, _| (),
         )
-        .map(|_| ())
     }
 
     fn vfs_resolve_inner(
@@ -229,14 +245,15 @@ impl GameWarsEngine {
         options: RequestOptions<'_>,
     ) -> Result<VfsResponse, EngineError> {
         let delivery = self.delivery(publication_id, rel_path, options.require_authorized)?;
-        self.resolve_delivery(delivery, options)
+        self.resolve_delivery(delivery, options, ReadPlan::response)
     }
 
-    fn resolve_delivery(
+    fn resolve_delivery<T>(
         &self,
         delivery: Delivery<'_>,
         options: RequestOptions<'_>,
-    ) -> Result<VfsResponse, EngineError> {
+        finish: impl Fn(&ReadPlan, &str, &str, u64, bool, Vec<u8>) -> T,
+    ) -> Result<T, EngineError> {
         let Delivery {
             clean_path,
             known_entry,
@@ -247,55 +264,56 @@ impl GameWarsEngine {
         let feed_gen = delivery.feed_gen;
         let epoch = delivery.epoch;
         let verify_still_deliverable = || delivery.verify(self);
-        let cached = |sha: &str,
-                      joined: Option<Arc<CapturedBody>>|
-         -> Result<Option<VfsResponse>, EngineError> {
-            let Some(blob) = self.storage.indexed_blob(sha) else {
-                return Ok(None);
-            };
-            let plan = options.plan(sha, blob.size())?;
-            // 可信清单与磁盘索引一致时，HEAD/304 只需索引元数据。预热必须检查文件仍在。
-            let trusted_match = || {
-                trusted_manifest
-                    && known_entry.as_ref().is_some_and(|(known, size)| {
-                        known.as_ref() == sha && *size == Some(blob.size())
+        let cached =
+            |sha: &str, joined: Option<Arc<CapturedBody>>| -> Result<Option<T>, EngineError> {
+                let Some(blob) = self.storage.indexed_blob(sha) else {
+                    return Ok(None);
+                };
+                let plan = options.plan(sha, blob.size())?;
+                // 可信清单与磁盘索引一致时，HEAD/304 只需索引元数据。预热必须检查文件仍在。
+                let trusted_match = || {
+                    trusted_manifest
+                        && known_entry.as_ref().is_some_and(|(known, size)| {
+                            known.as_ref() == sha && *size == Some(blob.size())
+                        })
+                };
+                if (options.head || plan.not_modified) && trusted_match() {
+                    blob.touch();
+                    verify_still_deliverable()?;
+                    return Ok(Some(finish(
+                        &plan,
+                        sha,
+                        clean_path,
+                        blob.size(),
+                        true,
+                        Vec::new(),
+                    )));
+                }
+                // 等待者只复用已提交的可信窗口，仍检查文件存在和大小，不共享发布授权或响应头。
+                let shared = joined
+                    .filter(|_| !plan.metadata_only && trusted_match())
+                    .and_then(|window| window.read(plan.read_range, blob.size()));
+                let Some((bytes, total)) =
+                    (match blob.read(plan.read_range, plan.metadata_only || shared.is_some()) {
+                        Ok(res) => res,
+                        Err(StorageError::RangeNotSatisfiable { total_size }) => {
+                            return Err(EngineError::RangeNotSatisfiable { total_size });
+                        }
+                        Err(_) => None,
                     })
-            };
-            if (options.head || plan.not_modified) && trusted_match() {
-                blob.touch();
+                else {
+                    return Ok(None);
+                };
                 verify_still_deliverable()?;
-                return Ok(Some(plan.response(
+                Ok(Some(finish(
+                    &plan,
                     sha,
                     clean_path,
-                    blob.size(),
+                    total,
                     true,
-                    Vec::new(),
-                )));
-            }
-            // 等待者只复用已提交的可信窗口，仍检查文件存在和大小，不共享发布授权或响应头。
-            let shared = joined
-                .filter(|_| !plan.metadata_only && trusted_match())
-                .and_then(|window| window.read(plan.read_range, blob.size()));
-            let Some((bytes, total)) =
-                (match blob.read(plan.read_range, plan.metadata_only || shared.is_some()) {
-                    Ok(res) => res,
-                    Err(StorageError::RangeNotSatisfiable { total_size }) => {
-                        return Err(EngineError::RangeNotSatisfiable { total_size });
-                    }
-                    Err(_) => None,
-                })
-            else {
-                return Ok(None);
+                    shared.unwrap_or(bytes),
+                )))
             };
-            verify_still_deliverable()?;
-            Ok(Some(plan.response(
-                sha,
-                clean_path,
-                total,
-                true,
-                shared.unwrap_or(bytes),
-            )))
-        };
         let mut cold_plan = None;
         if let Some((sha, known_size)) = &known_entry {
             if !is_hex64(sha) {
@@ -311,7 +329,7 @@ impl GameWarsEngine {
                     let plan = options.plan(sha, total)?;
                     verify_still_deliverable()?;
                     if options.head || plan.not_modified {
-                        return Ok(plan.response(sha, clean_path, total, false, Vec::new()));
+                        return Ok(finish(&plan, sha, clean_path, total, false, Vec::new()));
                     }
                     cold_plan = Some((plan, total));
                 }
@@ -484,7 +502,7 @@ impl GameWarsEngine {
                 .record_verified(clean_path, &sha, total);
         }
         drop(_p0_permit);
-        let captured_body = guard.finish(captured_body, cold_plan.is_some());
+        let captured_body = guard.finish(captured_body, cold_plan.is_some(), foreground);
 
         let plan = match cold_plan {
             Some((plan, _)) => plan,
@@ -492,7 +510,9 @@ impl GameWarsEngine {
         };
         let body = if plan.metadata_only {
             Vec::new()
-        } else if let Some(mem_bytes) = captured_body.take_if_complete(plan.read_range, total) {
+        } else if let Some(mem_bytes) =
+            captured_body.and_then(|b| b.take_if_complete(plan.read_range, total))
+        {
             mem_bytes
         } else {
             self.storage
@@ -505,6 +525,6 @@ impl GameWarsEngine {
                 .0
         };
         verify_still_deliverable()?;
-        Ok(plan.response(&sha, clean_path, total, false, body))
+        Ok(finish(&plan, &sha, clean_path, total, false, body))
     }
 }

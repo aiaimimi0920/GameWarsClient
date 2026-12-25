@@ -103,21 +103,26 @@ fn parallel_warmup_never_consumes_the_next_cards_queue() {
 
 #[test]
 fn cached_prewarm_reads_no_payload_and_preserves_foreground_vfs() {
+    use crate::engine_io::RESPONSE_BUILDS;
+
     let dir = tempdir().unwrap();
     let engine = GameWarsEngine::new(dir.path(), 8 * 1024 * 1024, "test", None).unwrap();
     let body = vec![42; 4 * 1024 * 1024];
     let sha = register(&engine, "arena.bin", &body);
     engine.storage.put_blob_verified(&sha, &body, None).unwrap();
+    let before = RESPONSE_BUILDS.get();
     for _ in 0..3 {
         enqueue(&engine, "arena.bin");
         assert_eq!(engine.prewarm_step(4), 1);
     }
+    assert_eq!(RESPONSE_BUILDS.get(), before);
     assert_eq!(engine.storage.payload_bytes_read.load(Ordering::Relaxed), 0);
     assert_eq!(engine.scheduler.lock().inflight_counts(), (0, 0));
     let response = engine
         .vfs_resolve("pub-test", "arena.bin", Some("bytes=10-19"))
         .unwrap();
     assert_eq!(response.body, vec![42; 10]);
+    assert_eq!(RESPONSE_BUILDS.get(), before + 1);
     assert_eq!(
         engine.storage.payload_bytes_read.load(Ordering::Relaxed),
         10

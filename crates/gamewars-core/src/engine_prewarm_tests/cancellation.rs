@@ -414,20 +414,36 @@ fn revoked_waiter_drops_the_shared_window_without_delivery() {
     assert!(!flight.has_window());
 }
 
+const JOIN_RANGE: Option<&str> = Some("bytes=70000-70100");
+
 #[test]
 fn foreground_join_keeps_single_download_and_gets_verified_range() {
-    check_foreground_join("pub-test", "alias.bin", false);
+    check_foreground_join("pub-test", "alias.bin", false, 1024 * 1024, JOIN_RANGE);
+}
+
+#[test]
+fn foreground_reuses_prewarm_write_buffer_only_within_budget() {
+    check_foreground_join("pub-test", "alias.bin", false, 96 * 1024, None);
+    check_foreground_join("pub-next", "other.bin", false, 256 * 1024, JOIN_RANGE);
+    check_foreground_join("pub-next", "other.bin", true, 256 * 1024, JOIN_RANGE);
+    check_foreground_join("pub-next", "other.bin", false, 256 * 1024 + 1, JOIN_RANGE);
 }
 
 #[test]
 fn another_publication_joins_the_download_but_not_the_authorization() {
-    check_foreground_join("pub-next", "other.bin", false);
-    check_foreground_join("pub-next", "other.bin", true);
+    check_foreground_join("pub-next", "other.bin", false, 1024 * 1024, JOIN_RANGE);
+    check_foreground_join("pub-next", "other.bin", true, 1024 * 1024, JOIN_RANGE);
 }
 
-fn check_foreground_join(publication: &'static str, path: &'static str, revoke: bool) {
+fn check_foreground_join(
+    publication: &'static str,
+    path: &'static str,
+    revoke: bool,
+    size: usize,
+    range: Option<&'static str>,
+) {
     let dir = tempdir().unwrap();
-    let body: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let body: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
     let (engine, listener, sha) = setup(dir.path(), &body);
     register(&engine, "alias.bin", &body);
     register_next(&engine, &sha, body.len());
@@ -436,7 +452,7 @@ fn check_foreground_join(publication: &'static str, path: &'static str, revoke: 
     let mut socket = start_download(&listener, &body, true);
     let foreground = engine.clone();
     let reader = std::thread::spawn(move || {
-        foreground.vfs_resolve_authorized(publication, path, Some("bytes=70000-70100"), false, None)
+        foreground.vfs_resolve_authorized(publication, path, range, false, None)
     });
     let flight = engine
         .inflight_fetches
@@ -467,10 +483,26 @@ fn check_foreground_join(publication: &'static str, path: &'static str, revoke: 
     } else {
         let response = result.unwrap();
         assert!(response.from_disk_cache);
-        assert_eq!(response.status, 206);
-        assert_eq!(response.body, body[70000..=70100]);
+        if range.is_none() {
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, body);
+        } else {
+            assert_eq!(response.status, 206);
+            assert_eq!(response.body, body[70000..=70100]);
+        }
     }
+    let reads = engine.storage.payload_bytes_read.load(Ordering::Relaxed);
+    let requested = if range.is_none() { size as u64 } else { 101 };
+    assert_eq!(
+        reads,
+        if revoke || size <= 256 * 1024 {
+            0
+        } else {
+            requested
+        }
+    );
     assert!(engine.storage.has_blob(&sha));
+    assert!(!flight.has_window());
     assert!(!flight.has_foreground_waiter());
     assert_eq!(engine.scheduler.lock().inflight_counts(), (0, 0));
 }

@@ -148,6 +148,7 @@ impl GameWarsEngine {
                 range: Some(&range),
                 ..Default::default()
             },
+            super::ReadPlan::response,
         )?;
         Ok((res.status == 206
             && res.etag == etag

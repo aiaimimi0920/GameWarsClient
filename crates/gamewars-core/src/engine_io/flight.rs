@@ -23,14 +23,24 @@ pub(super) enum Admission<'a> {
 
 impl FlightGuard<'_> {
     // 先发布不可变快照并放行等待者，发起者也只在锁外准备自己的响应。
-    pub(super) fn finish(mut self, captured: CapturedBody, trusted: bool) -> CapturedBody {
+    pub(super) fn finish(
+        mut self,
+        captured: CapturedBody,
+        trusted: bool,
+        foreground: bool,
+    ) -> Option<CapturedBody> {
         if !trusted || captured.len() == 0 || !self.flight.has_foreground_waiter() {
-            return captured;
+            return foreground.then_some(captured);
         }
         let shared = Arc::new(captured);
+        if !foreground {
+            // 预热发起者不消费正文，转交所有权，最后一个前台整块读者可直接取走原缓冲。
+            *self.window = Some(shared);
+            return None;
+        }
         *self.window = Some(Arc::clone(&shared));
         drop(self);
-        Arc::try_unwrap(shared).unwrap_or_else(|body| (*body).clone())
+        Some(Arc::try_unwrap(shared).unwrap_or_else(|body| (*body).clone()))
     }
 }
 
@@ -127,7 +137,7 @@ mod tests {
                 assert!(start.elapsed() < Duration::from_secs(5));
                 std::thread::yield_now();
             }
-            let body = leader.finish(writer.finish(), true);
+            let body = leader.finish(writer.finish(), true, true).unwrap();
             let a = first.join().unwrap();
             let b = second.join().unwrap();
             // 两个读者均未开始复制，门锁和常驻表此时已经释放正文。

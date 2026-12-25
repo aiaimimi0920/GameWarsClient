@@ -1,8 +1,9 @@
-//! Range 读取独占借用文件游标；保留少量空闲句柄和一个续窗工作区，不预读或复用旧正文。
+//! Range 和小块整读独占借用文件游标；保留少量空闲句柄和一个续窗工作区，不预读或复用旧正文。
 use super::*;
 use std::time::SystemTime;
 
 const MAX_IDLE_READERS: usize = 8;
+const MAX_REUSABLE_WHOLE_BYTES: u64 = 64 * 1024;
 
 #[cfg(test)]
 mod tests;
@@ -13,6 +14,7 @@ pub(super) struct BlobReader {
     path: PathBuf,
     position: u64,
     modified: Option<SystemTime>,
+    ranged: bool,
 }
 
 impl BlobIndexState {
@@ -25,7 +27,7 @@ impl BlobIndexState {
     }
 
     // 同一块最多留一个。并发读各用各的游标；返回被替换的句柄，在索引锁外关闭。
-    fn recycle_reader(&mut self, sha: &str, reader: BlobReader) -> Option<BlobReader> {
+    fn recycle_reader(&mut self, sha: &str, mut reader: BlobReader) -> Option<BlobReader> {
         if reader.modified.is_none() || self.evicting_blobs.contains(sha) {
             return Some(reader);
         }
@@ -33,9 +35,17 @@ impl BlobIndexState {
             return Some(reader);
         };
         let key = Arc::clone(&entry.key);
-        let old = self
-            .take_reader(sha)
-            .or_else(|| (self.readers.len() == MAX_IDLE_READERS).then(|| self.readers.remove(0).1));
+        let mut old = self.take_reader(sha);
+        if let Some(previous) = &old {
+            reader.ranged |= previous.ranged;
+        } else if self.readers.len() == MAX_IDLE_READERS {
+            // 小资源只借空位或替换最旧的整读，不能挤掉视频续读游标。
+            let victim = self.readers.iter().position(|(_, r)| !r.ranged);
+            let Some(i) = victim.or(reader.ranged.then_some(0)) else {
+                return Some(reader);
+            };
+            old = Some(self.readers.remove(i).1);
+        }
         self.readers.push((key, reader));
         old
     }
@@ -54,6 +64,21 @@ impl IndexedBlob<'_> {
 }
 
 impl DiskStorageManager {
+    pub(super) fn blob_file_matches(&self, sha: &str, size: u64) -> bool {
+        // 同一工作线程逐个预热时只复用路径空间，不缓存根目录、文件状态或验证结果。
+        thread_local! {
+            static SCRATCH: std::cell::Cell<PathBuf> = const { std::cell::Cell::new(PathBuf::new()) };
+        }
+        SCRATCH.with(|slot| {
+            let mut path = Self::blob_path_in(&self.root_dir, sha, slot.take());
+            let matches =
+                fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == size);
+            path.clear();
+            slot.set(path);
+            matches
+        })
+    }
+
     pub(crate) fn recycle_window(&self, mut bytes: Vec<u8>) {
         let mut idle = self.window_buffer.lock();
         if idle.capacity() < bytes.capacity() {
@@ -67,15 +92,17 @@ impl DiskStorageManager {
     }
 
     fn open_reader(&self, sha: &str, total: u64, ranged: bool) -> Option<BlobReader> {
-        if ranged {
+        let reusable = ranged || total <= MAX_REUSABLE_WHOLE_BYTES;
+        if reusable {
             let idle = self.index.lock().take_reader(sha);
-            if let Some(reader) = idle {
+            if let Some(mut reader) = idle {
                 // 不能仅检查句柄：文件可能已被外部删除或截断，旧句柄仍可读。
                 let meta = fs::symlink_metadata(&reader.path).ok()?;
                 if !meta.is_file() || meta.len() != total {
                     return None;
                 }
                 if meta.modified().ok() == reader.modified {
+                    reader.ranged |= ranged;
                     return Some(reader);
                 }
             }
@@ -88,12 +115,13 @@ impl DiskStorageManager {
         if !meta.is_file() || meta.len() != total {
             return None;
         }
-        let modified = if ranged { meta.modified().ok() } else { None };
+        let modified = if reusable { meta.modified().ok() } else { None };
         Some(BlobReader {
             file,
             path,
             position: 0,
             modified,
+            ranged,
         })
     }
 
@@ -123,12 +151,7 @@ impl DiskStorageManager {
             return Ok(None);
         }
         if head_only {
-            let path = self.blob_path(sha256);
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                self.invalidate_corrupted_blob(sha256);
-                return Ok(None);
-            };
-            if !meta.is_file() || meta.len() != total_size {
+            if !self.blob_file_matches(sha256, total_size) {
                 self.invalidate_corrupted_blob(sha256);
                 return Ok(None);
             }
